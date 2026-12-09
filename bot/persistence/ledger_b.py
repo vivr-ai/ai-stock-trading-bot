@@ -193,3 +193,39 @@ def apply_journal_entry(cur, entry) -> dict:
     cur.execute(ACK_APPLIED, dict(id=entry["id"], ts=entry["ts"], kind=entry["kind"],
                                   payload=_json.dumps(entry["payload"], default=str)))
     return done
+
+
+# ---- Decision AL §7: the writer refuses to run on an incomplete schema --------
+REQUIRED_COLUMNS = {
+    "trades": ("ledger_key",),
+    "closed_trades": ("entry_order_id", "exit_order_ids", "ledger_version"),
+    "lot_exit_allocations": ("entry_order_id", "exit_order_id", "symbol", "qty", "avg_price", "filled_at",
+                             "leg_role", "source", "finalised", "ledger_version"),
+    "journal_events": ("applied_at", "resolved_at"),
+}
+REQUIRED_UNIQUE_INDEXES = ("ux_trades_ledger_key", "ux_closed_trades_entry_order_id",
+                           "lot_exit_allocations_pkey")
+
+
+def schema_missing(cur) -> list:
+    """Everything the new-version writer depends on that is absent or not
+    usable (an index left INVALID or not unique counts as missing). Empty
+    list = complete. Read-only."""
+    missing = []
+    for table, cols in REQUIRED_COLUMNS.items():
+        cur.execute("SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = %s", (table,))
+        have = {r[0] for r in cur.fetchall()}
+        if not have:
+            missing.append(f"table {table}")
+            continue
+        missing += [f"{table}.{c}" for c in cols if c not in have]
+    cur.execute("SELECT c.relname, i.indisunique, i.indisvalid FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = ANY(%s)",
+                (list(REQUIRED_UNIQUE_INDEXES),))
+    idx = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
+    for name in REQUIRED_UNIQUE_INDEXES:
+        u, v = idx.get(name, (False, False))
+        if not (u and v):
+            missing.append(f"index {name}" + ("" if name not in idx else " (not unique/valid)"))
+    return missing

@@ -218,6 +218,33 @@ class Recorder:
             logger.error("Could not archive refused ledger op in the DB (journaled locally): %s", exc)
             return False
 
+    def ledger_schema_missing(self):
+        """Decision AL §7: what the new-version writer needs but the DB lacks
+        ([] = complete), or None if it can't be read."""
+        from . import ledger_b
+
+        if not self.enabled:
+            return None
+        try:
+            conn = self._psycopg2.connect(self.database_url, connect_timeout=5)
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        return ledger_b.schema_missing(cur)
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Ledger schema check failed: %s", exc)
+            return None
+
+    def journal_ledger_ops(self, ops) -> None:
+        """Keep keyed financial ops durably without touching the DB (used
+        while the required schema is incomplete); applied by replay later."""
+        from . import ledger_b
+
+        if self.journal is not None and ops:
+            self.journal.append("ledger_op", {"ops": ledger_b.ops_to_json(ops), "critical": True})
+
     def unresolved_ledger_ops(self):
         """Decision AL §5: new-version financial events that were NOT applied
         and have no recorded resolution. None if unreadable (callers fail

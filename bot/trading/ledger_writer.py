@@ -46,6 +46,33 @@ class LedgerWriter:
             logger.warning("LEDGER_B boundary set: %s (ledger_version %s)", self.state["boundary"],
                            L.LEDGER_VERSION)
         self.boundary = self.state["boundary"]
+        self._schema_ok = False
+        self.schema_problem = "not yet checked"
+
+    # ---- Decision AL §7: never write against an incomplete schema ------------
+    def schema_ready(self) -> bool:
+        if self._schema_ok:
+            return True
+        missing = self.recorder.ledger_schema_missing()
+        if missing is None:
+            self.schema_problem = "ledger schema unreadable"
+            return False
+        if missing:
+            self.schema_problem = "ledger schema incomplete: " + ", ".join(missing)
+            logger.critical("LEDGER_B %s - financial writes held in the journal, new entries blocked",
+                            self.schema_problem)
+            return False
+        self._schema_ok, self.schema_problem = True, ""
+        logger.warning("LEDGER_B schema check: OK (ledger_version %s)", L.LEDGER_VERSION)
+        return True
+
+    def _apply(self, ops) -> bool:
+        if not ops:
+            return True
+        if not self.schema_ready():
+            self.recorder.journal_ledger_ops(ops)       # durable; applied on recovery
+            return False
+        return self.recorder.apply_ledger_ops(ops)
 
     # ---- durable pending list ------------------------------------------------
     def _load(self) -> dict:
@@ -77,7 +104,7 @@ class LedgerWriter:
             "requested_price": Decimal(str(requested_price)) if requested_price is not None else None,
             "fill_confirmed": False, "status": "submitted", "reason": reason, "entry_path": entry_path,
             "sector": sector}}
-        self.recorder.apply_ledger_ops([op])
+        self._apply([op])
         self.on_exit(symbol, [order_id], hint=reason, entry_path=entry_path)
 
     # ---- Decision AL §5: unresolved financial recovery blocks NEW entries ----
@@ -85,6 +112,8 @@ class LedgerWriter:
         """(blocked, why) for Strategy.entry_blockers. Exits, protection, the
         lease and the account guard are never affected. Fails closed if the
         status can't be read. Raised as a critical alert by the strategy."""
+        if not self.schema_ready():
+            return True, self.schema_problem
         n = self.recorder.unresolved_ledger_ops()
         if n is None:
             return True, "financial recovery status unreadable"
@@ -112,10 +141,10 @@ class LedgerWriter:
         else:
             r.update(price=None, notional=None, qty=Decimal(str(fill.requested_qty)), fill_confirmed=False,
                      status=fill.status)
-        self.recorder.apply_ledger_ops([{"op": "trade", "row": r}])
+        self._apply([{"op": "trade", "row": r}])
 
     def buy_confirmed(self, order_id: str, fill) -> None:
-        self.recorder.apply_ledger_ops([{"op": "confirm", "row": {
+        self._apply([{"op": "confirm", "row": {
             "action": "buy", "order_id": order_id, "price": fill.price_exact, "qty": fill.qty_exact,
             "status": fill.status}}])
 
@@ -169,6 +198,8 @@ class LedgerWriter:
                 if p["symbol"] == symbol and not i.startswith("scan:")}
         if not pend:
             return {"status": "nothing"}
+        if not self.schema_ready():
+            return {"status": "deferred", "why": self.schema_problem}
         lots = self._lots(symbol)
         if lots is None:
             return {"status": "deferred", "why": "lots unreadable"}
@@ -197,7 +228,7 @@ class LedgerWriter:
         for lot in lots:
             if lot.entry_order_id in touched:
                 ops.append({"op": "close_check", "lot": dict(lot.__dict__), "hint": hint, "extra": {}})
-        applied = self.recorder.apply_ledger_ops(ops) if ops else True
+        applied = self._apply(ops)
         for oid in done:
             self.state["pending"].pop(oid, None)   # journaled ops are applied on recovery
         self._save()

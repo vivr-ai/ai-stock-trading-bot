@@ -188,5 +188,5 @@ def test_status_unreadable_fails_closed(tmp_path):
     from types import SimpleNamespace
 
     from bot.trading.ledger_writer import LedgerWriter
-    w = LedgerWriter(object(), SimpleNamespace(unresolved_ledger_ops=lambda: None), "s", str(tmp_path / "l.json"))
+    w = LedgerWriter(object(), SimpleNamespace(unresolved_ledger_ops=lambda: None, ledger_schema_missing=lambda: []), "s", str(tmp_path / "l.json"))
     assert w.entry_blocker() == (True, "financial recovery status unreadable")
