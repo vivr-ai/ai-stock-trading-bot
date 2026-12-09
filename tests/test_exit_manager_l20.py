@@ -468,3 +468,40 @@ def test_am1_restart_keeps_restore_protection_state(tmp_path):
     m2 = _restart(t, store)
     e = m2.exits["AAPL"]
     assert e.state == em.RESTORE_PROTECTION and e.failed_exits == t.m.exits["AAPL"].failed_exits
+
+
+# ---- Decision AN §3: unreadable exit-state file fails closed until broker reconciliation ----
+def _unreadable_restart(t, tmp_path):
+    p = tmp_path / "x.json"
+    p.write_text("{garbage")
+    store = em.ExitStore(str(p))
+    t.b.open_orders_snapshot = lambda: __import__("bot.trading.alpaca_client", fromlist=["x"]).BrokerSnapshot(True, [o for o in t.b.orders
+                                                               if o["status"] in em.WORKING_STATUSES], "")
+    m2 = _restart(t, store)
+    return m2, p
+
+
+def test_an3_unreadable_store_blocks_exit_orders_while_our_exit_order_is_working(tmp_path):
+    t = make()
+    t.m.request("AAPL", "time exit")
+    t.c.t += 1
+    t.m.step("AAPL")                                      # our sR replacement is now working
+    assert any(o["client_order_id"].startswith("sR-") for o in t.b.orders)
+    m2, p = _unreadable_restart(t, tmp_path)
+    assert list(tmp_path.glob("x.json.unreadable-*"))    # preserved for review
+    n = len(t.b.calls)
+    m2.request("AAPL", "time exit")
+    for _ in range(5):
+        t.c.t += 30
+        m2.step("AAPL")
+    assert [c for c in t.b.calls[n:] if c[0] in ("replace", "cancel", "submit")] == []
+    assert "exit_state_store" in keys(t.a)
+
+
+def test_an3_unreadable_store_resumes_after_clean_broker_reconciliation(tmp_path):
+    t = make()
+    m2, p = _unreadable_restart(t, tmp_path)              # only the original bracket legs are working
+    m2.request("AAPL", "time exit")
+    t.c.t += 1
+    m2.step("AAPL")
+    assert not m2._needs_reconcile and replaces(t.b)       # reconciled, store rewritten, exit proceeds

@@ -121,7 +121,7 @@ def test_exit_manager_wiring_follows_the_flag(cfg_env, tmp_path, pg_url, enabled
     assert strategy.protection.hold_off("VZ", {}, []) == xm.holds_protection("VZ", {}, [])
     strategy._direct_sells = {"VZ": __import__("time").monotonic()}
     assert strategy.protection.hold_off("VZ", {"qty": 1}, []) is False          # no broker evidence
-    sx = {"symbol": "VZ", "side": "sell", "status": "new", "client_order_id": "sX-VZ-abc-1"}
+    sx = {"symbol": "VZ", "side": "sell", "status": "new", "client_order_id": "sX-VZ-abc-1", "qty": 1.0, "filled_qty": 0.0}
     assert strategy.protection.hold_off("VZ", {"qty": 1}, [sx]) is True
     assert xm.lease_ok() is False                               # lease not held: D8, nothing sent
 

@@ -2360,12 +2360,20 @@ class SentimentStrategy:
         if time.monotonic() - started > self.DIRECT_SELL_HOLD_S:
             self._direct_sells.pop(symbol, None)
             return False
-        if orders is None:
+        if orders is None or position is None:
+            return False
+        held = float(position.get("qty") or 0.0)
+        if held <= 0:
             return False
         from .alpaca_client import WORKING_STATUSES as _W
         tag = getattr(self.broker, "env_tag", "p")
-        return any(o.get("symbol") == symbol and o.get("side") == "sell" and o.get("status") in _W
-                   and (o.get("client_order_id") or "").startswith(f"{tag}X-{symbol}-") for o in orders)
+        # Decision AN §3: only while our working direct sell covers the WHOLE
+        # remaining position; any uncovered remainder is protected as normal.
+        unfilled = sum(max(0.0, float(o.get("qty") or 0.0) - float(o.get("filled_qty") or 0.0))
+                       for o in orders if o.get("symbol") == symbol and o.get("side") == "sell"
+                       and o.get("status") in _W
+                       and (o.get("client_order_id") or "").startswith(f"{tag}X-{symbol}-"))
+        return unfilled + 1e-6 >= held
 
     def direct_sell_marked(self, symbol: str) -> bool:
         started = self.__dict__.get("_direct_sells", {}).get(symbol)

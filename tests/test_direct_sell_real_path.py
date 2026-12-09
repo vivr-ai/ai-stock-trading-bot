@@ -102,3 +102,15 @@ def test_direct_sell_never_runs_alongside_the_exit_manager():
     s.exit_manager.exits = {"VZ": object()}
     assert s._do_sell("VZ", SENT, "TEST exit t20", entry_path="TEST", bypass_exit_manager=True) is False
     assert s.broker.orders == [] and s.broker.cancelled == []
+
+
+def test_an3_hold_off_only_while_the_sell_covers_the_remaining_position():
+    s = strat()
+    s._do_sell("VZ", SENT, "TEST exit t20", entry_path="TEST", bypass_exit_manager=True)
+    x = s.broker.orders[-1]
+    assert s.direct_sell_in_progress("VZ", {"qty": 1}, s.broker.orders) is True
+    assert s.direct_sell_in_progress("VZ", {"qty": 3}, s.broker.orders) is False    # remainder uncovered
+    x["qty"], x["filled_qty"], x["status"] = 4.0, 2.0, "partially_filled"
+    assert s.direct_sell_in_progress("VZ", {"qty": 2}, s.broker.orders) is True
+    assert s.direct_sell_in_progress("VZ", {"qty": 3}, s.broker.orders) is False
+    assert s.direct_sell_in_progress("VZ", None, s.broker.orders) is False          # no position evidence

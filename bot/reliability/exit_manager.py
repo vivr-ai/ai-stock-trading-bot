@@ -234,6 +234,8 @@ class ExitManager:
         now = self.clock()
         if not self.lease_ok():
             return self._defer(e, "trading lease not verified (D8: no submissions)")
+        if getattr(self, "_needs_reconcile", False) and not self._reconcile_after_unreadable_store():
+            return self._defer(e, "exit state was unreadable; waiting for broker reconciliation")
         if not self.market_open():
             return self._defer(e, "market closed", count=False)
         v = self._read(sym)
@@ -724,6 +726,34 @@ class ExitManager:
                 pass
         return self._persist_ok
 
+    def _reconcile_after_unreadable_store(self) -> bool:
+        """Resume only when (1) the broker's open orders are readable, (2) none
+        of them is one of our exit orders (R/X) - an in-flight exit we no
+        longer remember must be reviewed, not raced - and (3) a fresh store can
+        be written."""
+        get = getattr(self.broker, "open_orders_snapshot", None)
+        snap = get() if get is not None else None
+        if snap is None or not snap.ok:
+            return False
+        ours = [o.get("client_order_id") for o in snap.data or []
+                if (o.get("client_order_id") or "").startswith((f"{self.env_tag}R-", f"{self.env_tag}X-"))]
+        if ours:
+            try:
+                self.alerts.raise_("exit_state_store", f"Exit state was lost while exit orders {ours} are "
+                                   "working - operator review required; no exit orders sent.", "critical", 3600)
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        if not self._persist():
+            return False
+        self._needs_reconcile = False
+        logger.warning("Exit state store reconciled with the broker (no exit orders of ours working); resuming")
+        try:
+            self.alerts.resolve("exit_state_store", "Exit state store reconciled; exit handling resumed.")
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
     def _submissions_allowed(self, e: Exit) -> bool:
         if getattr(self, "_persist_ok", True):
             return True
@@ -737,7 +767,24 @@ class ExitManager:
         try:
             recs = self.store.load() or {}
         except Exception as exc:  # noqa: BLE001
-            logger.error("Exit state store unreadable (starting without it): %s", exc)
+            # Decision AN §3: fail closed. Keep the unreadable file for review;
+            # no exit order is sent until a broker reconciliation shows none of
+            # our exit orders is working and a fresh store can be written.
+            aside = f"{self.store.path}.unreadable-{int(self.clock())}"
+            try:
+                os.replace(self.store.path, aside)
+            except OSError:
+                aside = self.store.path
+            self._needs_reconcile = True
+            self._persist_ok = False
+            logger.critical("Exit state store unreadable (%s); preserved as %s. Exit submissions blocked "
+                            "until broker reconciliation.", exc, aside)
+            try:
+                self.alerts.raise_("exit_state_store", f"Exit state file unreadable ({exc}); kept as {aside}. "
+                                   "No exit orders are sent until the broker shows no exit order of ours "
+                                   "is working. Protection is unaffected.", "critical", 3600)
+            except Exception:  # noqa: BLE001
+                pass
             return
         for sym, r in recs.items():
             e = Exit(sym, r.get("reason") or "restored", r.get("requested_at") or self.clock())
