@@ -271,6 +271,17 @@ def build(cfg):
             # Review 13 Nov: one owner per recovery - while an exit is active the
             # exit manager owns the position, the protection manager stands back.
             strategy.protection.exit_owns = strategy.exit_manager.owns_recovery
+    # Workstream B (Decisions AI/AK): one writer for new-version financial
+    # records (resolver + lot allocation + keyed ops). Needs the database
+    # recorder; without DATABASE_URL the legacy CSV-only paths remain.
+    strategy.ledger = None
+    if getattr(base_recorder, "enabled", False):
+        from bot.trading.ledger_writer import LedgerWriter
+
+        strategy.ledger = LedgerWriter(
+            broker, strategy.recorder, "s" if cfg.deployment.is_staging else "p",
+            store_path=os.path.normpath(os.path.join(rel.journal_dir or "logs", "..", "ledger_state",
+                                                     "ledger.json")))
     # Stage 6c: staging-only fault injection (refuses to load outside staging).
     from bot.reliability.fault_injection import from_env as _faults_from_env
 

@@ -217,7 +217,9 @@ class TestEntryRunner:
                     requested_price=req["ask"], fill_price=fill.price, fill_qty=fill.qty,
                     status=fill.status, confirmed=fill.confirmed)
         self.strategy.recorder.record_trade(
-            action="buy", symbol=req["symbol"], qty=fill.qty, price=fill.price, notional=fill.notional,
+            action="buy", symbol=req["symbol"], qty=fill.qty,
+                price=fill.price if (fill.confirmed or getattr(self.strategy, 'ledger', None) is None) else None,
+                notional=fill.notional if (fill.confirmed or getattr(self.strategy, 'ledger', None) is None) else None,
             sentiment=None, stop_price=stop, take_profit=tp, reason=f"TEST entry {req['id']}",
             rationale="staging test entry (exit-system validation)", dry_run=False,
             order_id=order.order_id, status=fill.status, sector="TEST", entry_path="TEST",

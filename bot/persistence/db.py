@@ -200,6 +200,28 @@ class Recorder:
             except Exception:  # noqa: BLE001
                 pass
 
+    def load_ledger_allocations(self, entry_order_ids):
+        """Workstream B read: recorded allocations for these lots (Decimals), or
+        None if the DB can't be read (the caller then defers - never guesses)."""
+        from . import ledger_b
+
+        if not self.enabled:
+            return None
+        ids = list(entry_order_ids)
+        if not ids:
+            return []
+        try:
+            conn = self._psycopg2.connect(self.database_url, connect_timeout=5)
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        return ledger_b.load_allocations(cur, ids)
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Ledger allocation read failed: %s", exc)
+            return None
+
     def apply_ledger_ops(self, ops) -> bool:
         """Workstream B: apply keyed financial ops in ONE transaction. If the DB
         can't take them, they are journaled locally as one critical 'ledger_op'

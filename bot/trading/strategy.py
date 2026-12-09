@@ -343,6 +343,12 @@ class SentimentStrategy:
         self._position_details_cache = None
         if self.db_gate is not None:
             db_ok = self.db_gate.check()
+            ledger = getattr(self, "ledger", None)
+            if ledger is not None and db_ok:
+                try:
+                    ledger.sync()          # Workstream B: finish pending financial work
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("Ledger sync failed: %s", exc)
             if not db_ok and new_entries_allowed:
                 new_entries_allowed = False
                 self._entry_block_reason = f"db_unavailable: {self.db_gate.last_reason}"
@@ -977,6 +983,21 @@ class SentimentStrategy:
         (trades.stop_price / trades.take_profit) and use
         _classify_bracket_exit to log the specific leg that fired, instead of
         the old always-ambiguous "stop_loss_or_take_profit" label."""
+        ledger = getattr(self, "ledger", None)
+        if ledger is not None:
+            # Workstream B / L23: attribute the exit to the orders that actually
+            # executed (bracket legs, our own sells) - never last_fill or a
+            # market price. Reason comes from the executed leg.
+            ledger.broker_side_exit(symbol)
+            self.state.pop_open(symbol)
+            if self.recorder is not None:
+                self.recorder.clear_position_peak(symbol)
+                self.__dict__.setdefault("_mem_peaks", {}).pop(symbol, None)
+                self.__dict__.setdefault("_trail_mem", {}).pop(symbol, None)
+                if hasattr(self.recorder, "clear_trailing_state"):
+                    self.recorder.clear_trailing_state(symbol)
+                self.recorder.clear_stagnation_checkpoint(symbol)
+            return
         if self.closed_trade_logger is None:
             return
         lot = self.state.peek_open(symbol)
@@ -2159,7 +2180,9 @@ class SentimentStrategy:
                                   tagged_reason, dry_run=False, order_id=order.order_id,
                                   status=fill.status, entry_path=entry_path)
             self.recorder.record_trade(
-                action="buy", symbol=symbol, qty=fill.qty, price=fill.price, notional=fill.notional,
+                action="buy", symbol=symbol, qty=fill.qty,
+                price=fill.price if (fill.confirmed or getattr(self, 'ledger', None) is None) else None,
+                notional=fill.notional if (fill.confirmed or getattr(self, 'ledger', None) is None) else None,
                 sentiment=sentiment, stop_price=plan.stop_price, take_profit=plan.take_profit_price,
                 reason=tagged_reason, rationale=sentiment.rationale, dry_run=False,
                 order_id=order.order_id, status=fill.status,
@@ -2265,6 +2288,14 @@ class SentimentStrategy:
             logger.info("Exit %s closed by %s (not ours); auto-exit logging will record it.",
                         symbol, cid or "an unknown order")
             return
+        ledger = getattr(self, "ledger", None)
+        if ledger is not None:
+            # Workstream B: the resolver reads the executed order itself (exact
+            # Decimals); sell row, allocation and closure in one keyed op set.
+            ledger.on_exit(symbol, [fill.get("id")], hint=reason, entry_path="exit_manager")
+            self.state.pop_open(symbol)
+            self._after_exit_housekeeping(symbol, reason)
+            return
         price = fill.get("filled_avg_price")
         self.recorder.record_trade(
             action="sell", symbol=symbol, qty=int(fill.get("filled_qty") or 0), price=price or 0.0,
@@ -2296,6 +2327,15 @@ class SentimentStrategy:
             confidence_score=lot.get("sentiment_score"), confidence_label=lot.get("sentiment_label"),
             market_regime=lot.get("market_regime"), strategy_version=lot.get("strategy_version"),
         )
+
+    def _after_exit_housekeeping(self, symbol: str, reason: str) -> None:
+        self.recorder.record_notification(type_="trade_executed", title=f"SELL {symbol}", message=reason)
+        self.recorder.clear_position_peak(symbol)
+        self.__dict__.setdefault("_mem_peaks", {}).pop(symbol, None)
+        self.__dict__.setdefault("_trail_mem", {}).pop(symbol, None)
+        if hasattr(self.recorder, "clear_trailing_state"):
+            self.recorder.clear_trailing_state(symbol)
+        self.recorder.clear_stagnation_checkpoint(symbol)
 
     def _do_sell(self, symbol, sentiment, reason, entry_path: str = "sentiment_momentum",
                  bypass_exit_manager: bool = False) -> bool:
@@ -2434,6 +2474,26 @@ class SentimentStrategy:
         logger.info("Submitted CLOSE %s: order %s (%s)", symbol, order.order_id, reason,
                     extra={"symbol": symbol, "decision": "sell", "dry_run": False,
                            "order_id": order.order_id, "reason": reason})
+        ledger = getattr(self, "ledger", None)
+        if ledger is not None:
+            # Workstream B / L24: an accepted sell is not a trade. Provisional
+            # row (price NULL, decision price kept apart), confirmed from the
+            # broker's own order - now if already filled, else by the per-cycle
+            # sync. No latest_price, no order.filled_avg_price-or-guess.
+            self.trade_logger.log("sell", symbol, order.qty, 0.0, 0.0, sentiment, 0.0, 0.0,
+                                  reason, dry_run=False, order_id=order.order_id,
+                                  status=order.status, entry_path=entry_path)
+            ledger.sell_submitted(symbol, order.order_id, order.qty, None, reason, entry_path,
+                                  sector=sector_of(symbol))
+            self.recorder.record_decision(
+                symbol=symbol, decision="sell", reason=reason, sentiment_score=sentiment.score,
+                sentiment_label=sentiment.label, headline_count=sentiment.article_count,
+                rationale=sentiment.rationale,
+                extra={"dry_run": False, "order_id": order.order_id, "status": order.status},
+            )
+            self.state.pop_open(symbol)
+            self._after_exit_housekeeping(symbol, reason)
+            return True
         self.trade_logger.log("sell", symbol, order.qty, 0.0, 0.0, sentiment, 0.0, 0.0,
                               reason, dry_run=False, order_id=order.order_id,
                               status=order.status, entry_path=entry_path)

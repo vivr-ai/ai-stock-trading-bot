@@ -1,0 +1,180 @@
+"""Workstream B (Decisions AI/AK): the ONE writer of new-version financial
+records. Every exit path calls `on_exit` with the broker order id(s) that
+executed; nothing here ever uses a market, decision or `last_fill` price.
+
+  bot sell (_do_sell, L24)        provisional sell row (price NULL) + on_exit
+  exit manager (_record_managed_exit)                                on_exit
+  broker bracket fill (_log_auto_exit, L23)  on_exit(every filled sell since boundary)
+
+on_exit resolves each exit order and the symbol's lots from the broker
+(exact Decimals), allocates cumulatively, and hands ONE keyed op list to
+Recorder.apply_ledger_ops (one transaction; journaled if the DB is down).
+Exit orders that are not terminal yet stay in a small persisted pending list
+and are re-resolved every cycle (`sync`) until finalised - confirmation
+within one successful cycle after complete broker evidence (AK §8).
+
+Lots are the filled BUY orders since the ledger boundary (the first start of
+this version, persisted; AK §9 evidence boundary). A position held before
+the boundary is an adopted lot with an unresolved cost basis: it gets no
+invented closed trade.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Callable, Dict, Iterable, List, Optional
+
+from . import lots as L
+from .order_resolver import OrderFill, resolve_order
+
+logger = logging.getLogger(__name__)
+
+
+class LedgerWriter:
+    def __init__(self, broker, recorder, env_tag: str, store_path: str,
+                 clock: Callable[[], float] = time.time):
+        self.broker, self.recorder, self.env_tag = broker, recorder, env_tag
+        self.store_path, self.clock = store_path, clock
+        self.state = self._load()
+        if not self.state.get("boundary"):
+            self.state["boundary"] = datetime.fromtimestamp(clock(), tz=timezone.utc).isoformat()
+            self._save()
+            logger.warning("LEDGER_B boundary set: %s (ledger_version %s)", self.state["boundary"],
+                           L.LEDGER_VERSION)
+        self.boundary = self.state["boundary"]
+
+    # ---- durable pending list ------------------------------------------------
+    def _load(self) -> dict:
+        try:
+            with open(self.store_path, encoding="utf-8") as f:
+                d = json.load(f)
+        except FileNotFoundError:
+            d = {}
+        d.setdefault("pending", {})
+        return d
+
+    def _save(self) -> None:
+        os.makedirs(os.path.dirname(self.store_path) or ".", exist_ok=True)
+        tmp = self.store_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.store_path)
+
+    # ---- entry points ------------------------------------------------------------
+    def sell_submitted(self, symbol: str, order_id: str, qty, requested_price, reason: str,
+                       entry_path: str, sector: Optional[str] = None) -> None:
+        """L24: an accepted sell is not a trade. Record it provisional - price
+        NULL, the decision price kept apart - then resolve it."""
+        op = {"op": "trade", "row": {
+            "action": "sell", "symbol": symbol, "order_id": order_id,
+            "qty": Decimal(str(qty)) if qty is not None else None, "price": None, "notional": None,
+            "requested_price": Decimal(str(requested_price)) if requested_price is not None else None,
+            "fill_confirmed": False, "status": "submitted", "reason": reason, "entry_path": entry_path,
+            "sector": sector}}
+        self.recorder.apply_ledger_ops([op])
+        self.on_exit(symbol, [order_id], hint=reason, entry_path=entry_path)
+
+    def on_exit(self, symbol: str, exit_order_ids: Iterable[str], hint: Optional[str] = None,
+                entry_path: Optional[str] = None) -> dict:
+        ids = [i for i in dict.fromkeys(exit_order_ids) if i]
+        for i in ids:
+            self.state["pending"].setdefault(i, {"symbol": symbol, "hint": hint, "entry_path": entry_path})
+        self._save()
+        return self._process(symbol)
+
+    def broker_side_exit(self, symbol: str) -> dict:
+        """L23 path: the position vanished. Every filled sell for the symbol
+        since the boundary is a candidate; already-finalised ones are no-ops."""
+        snap = self.broker.symbol_orders_snapshot(symbol, after_iso=self.boundary)
+        if not snap.ok:
+            logger.warning("Broker-side exit %s: order history unreadable; will retry", symbol)
+            self.state["pending"].setdefault(f"scan:{symbol}", {"symbol": symbol, "hint": None})
+            self._save()
+            return {"status": "deferred"}
+        ids = [o.get("id") for o in snap.data or [] if o.get("side") == "sell"
+               and (o.get("filled_qty") or 0) > 0]
+        self.state["pending"].pop(f"scan:{symbol}", None)
+        return self.on_exit(symbol, ids)
+
+    def sync(self) -> None:
+        """Every cycle: finish whatever is pending (delayed fills, DB outage)."""
+        for sym in sorted({p["symbol"] for p in self.state["pending"].values()}):
+            if f"scan:{sym}" in self.state["pending"]:
+                self.broker_side_exit(sym)
+            else:
+                self._process(sym)
+
+    # ---- the work ------------------------------------------------------------------
+    def _lots(self, symbol: str) -> Optional[List[L.Lot]]:
+        snap = self.broker.symbol_orders_snapshot(symbol, after_iso=self.boundary)
+        if not snap.ok:
+            return None
+        out = []
+        for o in snap.data or []:
+            if o.get("side") != "buy" or not (o.get("filled_qty") or 0) > 0:
+                continue
+            f = resolve_order(self.broker, o.get("id"), self.env_tag)
+            if f.state == "unknown":
+                return None              # can't be sure of the lots: don't write
+            out.append(L.lot_from_entry(f))
+        return out
+
+    def _process(self, symbol: str) -> dict:
+        pend = {i: p for i, p in self.state["pending"].items()
+                if p["symbol"] == symbol and not i.startswith("scan:")}
+        if not pend:
+            return {"status": "nothing"}
+        lots = self._lots(symbol)
+        if lots is None:
+            return {"status": "deferred", "why": "lots unreadable"}
+        existing = self.recorder.load_ledger_allocations([l.entry_order_id for l in lots])
+        if existing is None:
+            return {"status": "deferred", "why": "allocations unreadable"}
+        ops, done, touched, problems = [], [], set(), []
+        for oid, meta in sorted(pend.items()):
+            f = resolve_order(self.broker, oid, self.env_tag)
+            if f.state == "unknown":
+                problems.append(f"{oid}: {f.problem}")
+                continue
+            if f.executed:
+                ops.append(self._trade_op(f, meta))
+            res = L.allocate_exit(lots, existing, f)
+            if res.problem and not res.stale:
+                problems.append(res.problem)
+            for a in res.changes:
+                ops.append({"op": "alloc", "a": dict(a.__dict__)})
+                touched.add(a.entry_order_id)
+                existing = [x for x in existing if x.key != a.key] + [a]
+            if f.complete:
+                done.append(oid)
+        hints = {meta.get("hint") for meta in pend.values() if meta.get("hint")}
+        hint = next(iter(hints)) if len(hints) == 1 else None
+        for lot in lots:
+            if lot.entry_order_id in touched:
+                ops.append({"op": "close_check", "lot": dict(lot.__dict__), "hint": hint, "extra": {}})
+        applied = self.recorder.apply_ledger_ops(ops) if ops else True
+        for oid in done:
+            self.state["pending"].pop(oid, None)   # journaled ops are applied on recovery
+        self._save()
+        if problems:
+            logger.error("LEDGER %s: %s", symbol, "; ".join(problems))
+        return {"status": "applied" if applied else "journaled", "ops": len(ops), "done": done,
+                "problems": problems}
+
+    @staticmethod
+    def _trade_op(f: OrderFill, meta: dict) -> dict:
+        confirmed = f.complete and f.executed
+        return {"op": "trade", "row": {
+            "action": "sell", "symbol": f.symbol, "order_id": f.order_id,
+            "qty": f.filled_qty if f.executed else f.qty,
+            "price": f.filled_avg_price if confirmed else None,
+            "notional": (f.filled_qty * f.filled_avg_price) if confirmed else None,
+            "fill_confirmed": confirmed, "status": f.raw_status,
+            "reason": meta.get("hint") or f"broker exit ({f.leg_role})",
+            "entry_path": meta.get("entry_path") or f.leg_role}}

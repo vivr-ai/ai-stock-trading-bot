@@ -69,3 +69,42 @@ def test_test_hook_bypass_uses_the_bots_own_sell_even_with_the_exit_manager_on()
     s.protection = None
     assert s._do_sell("VZ", SENT, "TEST exit t20", entry_path="TEST", bypass_exit_manager=True) is False
     assert called == ["VZ"]
+
+
+class Ledger:
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        return lambda *a, **k: self.calls.append((name, a, k))
+
+
+def _with_ledger(s):
+    s.ledger = Ledger()
+    s.state = SimpleNamespace(pop_open=lambda sym: None, peek_open=lambda sym: None)
+    s.trade_logger = SimpleNamespace(log=lambda *a, **k: None)
+    boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError("no market/last_fill price in B paths"))  # noqa: E731
+    s.broker.latest_price = boom
+    s.broker.last_fill = boom
+    return s
+
+
+def test_b_bot_sell_path_records_provisional_and_never_prices_from_market():
+    s = _with_ledger(make())
+    s.broker.close_position = lambda sym: SimpleNamespace(order_id="S1", qty=1, status="accepted",
+                                                         filled_avg_price=None)
+    s.protection = None
+    assert s._do_sell("VZ", SENT, "sentiment -6") is True
+    name, a, k = s.ledger.calls[0]
+    assert name == "sell_submitted" and a[:2] == ("VZ", "S1") and a[3] is None
+    assert not [c for c in s.recorder.calls if c[0] in ("record_trade", "record_closed_trade")]
+
+
+def test_b_managed_and_auto_exit_paths_go_through_the_ledger():
+    s = _with_ledger(make(em.REPRICING))
+    s._record_managed_exit("VZ", "TEST exit t09", {"client_order_id": "sR-VZ-x-1", "id": "R1",
+                                                   "filled_avg_price": 48.53, "filled_qty": 1})
+    s._log_auto_exit("VZ")
+    assert [c[0] for c in s.ledger.calls] == ["on_exit", "broker_side_exit"]
+    assert s.ledger.calls[0][1] == ("VZ", ["R1"])
+    assert not [c for c in s.recorder.calls if c[0] in ("record_trade", "record_closed_trade")]
