@@ -691,3 +691,10 @@ CREATE TABLE IF NOT EXISTS lot_exit_allocations (
     PRIMARY KEY (entry_order_id, exit_order_id)
 );
 CREATE INDEX IF NOT EXISTS idx_lot_exit_allocations_exit ON lot_exit_allocations (exit_order_id);
+
+-- Workstream B5 (Decision AK §7): archived vs APPLIED. A journal_events row
+-- alone proves only that the entry was archived. applied_at is set - in the
+-- same transaction as the business writes - only for keyed financial
+-- entries (kind 'ledger_op') whose writes were actually applied. Old-format
+-- entries keep NULL: archived, unapplied.
+ALTER TABLE journal_events ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ;

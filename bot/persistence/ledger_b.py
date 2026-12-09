@@ -95,3 +95,80 @@ def load_allocations(cur, entry_order_ids) -> list:
     return [Allocation(entry_order_id=r[0], exit_order_id=r[1], symbol=r[2], qty=r[3], avg_price=r[4],
                        leg_role=r[5], filled_at=r[6], finalised=r[7], source=r[8], ledger_version=r[9])
             for r in cur.fetchall()]
+
+
+# ---- B5: keyed financial ops, journaled when the DB is down, applied once ----
+# An op list is plain JSON (Decimals as strings) so it survives the local
+# journal exactly. Ops:
+#   {"op": "trade", "row": {...}}                       -> upsert_trade
+#   {"op": "alloc", "a": {...}}                         -> upsert_allocation
+#   {"op": "close_check", "lot": {...}, "hint": str, "extra": {...}}
+#        -> recompute the closure from the allocations NOW in the DB (same
+#           transaction), insert it if complete; so a sell row, its
+#           allocation and the closed trade can never be half-applied.
+import json as _json  # noqa: E402
+from decimal import Decimal as _D  # noqa: E402
+
+from ..trading import lots as _lots  # noqa: E402
+
+_DEC_FIELDS = {"qty", "price", "notional", "requested_price", "stop_price", "take_profit", "avg_price"}
+
+
+def _enc(v):
+    return str(v) if isinstance(v, _D) else v
+
+
+def ops_to_json(ops) -> list:
+    out = []
+    for o in ops:
+        o = dict(o)
+        for k in ("row", "a", "lot", "extra"):
+            if k in o and o[k] is not None:
+                o[k] = {kk: _enc(vv) for kk, vv in o[k].items()}
+        out.append(o)
+    return _json.loads(_json.dumps(out))
+
+
+def _dec(d: dict) -> dict:
+    return {k: (_D(v) if k in _DEC_FIELDS and v is not None else v) for k, v in d.items()}
+
+
+def apply_ops(cur, ops) -> dict:
+    """Apply one op list inside the caller's transaction. Raises on an
+    invariant breach (the caller's transaction then rolls back)."""
+    done = {"trades": 0, "allocs": 0, "closed": 0}
+    for o in ops:
+        if o["op"] == "trade":
+            upsert_trade(cur, _dec(o["row"]))
+            done["trades"] += 1
+        elif o["op"] == "alloc":
+            upsert_allocation(cur, _lots.Allocation(**_dec(o["a"])))
+            done["allocs"] += 1
+        elif o["op"] == "close_check":
+            lot = _lots.Lot(**_dec({**o["lot"], "avg_price": o["lot"].get("avg_price")}))
+            allocs = load_allocations(cur, [lot.entry_order_id])
+            total = sum((a.qty for a in allocs), _D(0))
+            if lot.qty is not None and total > lot.qty:
+                raise RuntimeError(f"allocations {total} exceed lot {lot.entry_order_id} qty {lot.qty}")
+            ct = _lots.closure(lot, allocs, o.get("hint"))
+            if ct is not None and insert_closed(cur, ct, o.get("extra")) is not None:
+                done["closed"] += 1
+        else:
+            raise ValueError(f"unknown ledger op {o['op']!r}")
+    return done
+
+
+ACK_APPLIED = """
+INSERT INTO journal_events (id, journaled_at, kind, payload, applied_at)
+VALUES (%(id)s, %(ts)s, %(kind)s, %(payload)s::jsonb, now())
+ON CONFLICT (id) DO UPDATE SET applied_at = now() WHERE journal_events.applied_at IS NULL
+"""
+
+
+def apply_journal_entry(cur, entry) -> dict:
+    """One journaled 'ledger_op' entry: business writes + applied ack in the
+    caller's single transaction. Re-running it is a no-op by key."""
+    done = apply_ops(cur, entry["payload"]["ops"])
+    cur.execute(ACK_APPLIED, dict(id=entry["id"], ts=entry["ts"], kind=entry["kind"],
+                                  payload=_json.dumps(entry["payload"], default=str)))
+    return done

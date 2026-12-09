@@ -177,13 +177,33 @@ def closure(lot: Lot, allocations: List[Allocation], reason_hint: Optional[str] 
     for a in sorted(mine, key=lambda a: (a.filled_at or "", a.exit_order_id)):
         r = REASON.get(a.leg_role, a.leg_role)
         parts[r] = parts.get(r, ZERO) + a.qty
-    reason = "+".join(f"{r}({_fmt(v)})" for r, v in parts.items()) if len(parts) > 1 else next(iter(parts))
-    if reason_hint:
-        reason = f"{reason_hint} [{reason}]"
+    reason = _reason(parts, reason_hint)
     return ClosedTrade(entry_order_id=lot.entry_order_id, symbol=lot.symbol, qty=q, entry_price=lot.avg_price,
                        exit_price=exit_px, pnl=pnl, pnl_pct=(pnl / basis * 100) if basis else ZERO,
                        exit_reason=reason, exit_order_ids=sorted({a.exit_order_id for a in mine}),
                        entry_time=lot.opened_at)
+
+
+BRACKET = ("stop_loss", "take_profit")
+
+
+def _reason(parts: Dict[str, Decimal], hint: Optional[str]) -> str:
+    """Consumers (pattern discovery) recognise broker bracket exits by the
+    'auto_exit' prefix, as legacy rows were written; keep that meaning, but
+    name the leg(s) that actually executed instead of guessing from price."""
+    def label(keys):
+        ks = [k for k in parts if k in keys]
+        if len(ks) == 1 and len(parts) == 1:
+            return ks[0]
+        return "+".join(f"{k}({_fmt(parts[k])})" for k in ks)
+    bracket = [k for k in parts if k in BRACKET]
+    other = [k for k in parts if k not in BRACKET]
+    out = []
+    if other:
+        out.append(hint or label(other))
+    if bracket:
+        out.append(f"auto_exit ({label(bracket)})")
+    return " + ".join(out)
 
 
 def _fmt(d: Decimal) -> str:

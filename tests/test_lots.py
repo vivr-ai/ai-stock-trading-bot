@@ -33,7 +33,7 @@ def test_e1_partial_tp_then_stop():
                                                              typ="stop", role="stop_loss", at="2026-12-01T16:00:00Z")))
     ct = L.closure(lt, allocs)
     assert ct.exit_price == D("50.21") and ct.pnl == D("19.770") and ct.qty == D(100)
-    assert ct.exit_reason == "take_profit(40)+stop_loss(60)" and ct.exit_order_ids == ["S1", "T1"]
+    assert ct.exit_reason == "auto_exit (take_profit(40)+stop_loss(60))" and ct.exit_order_ids == ["S1", "T1"]
 
 
 def test_e2_cancelled_partial_entry_lot_is_executed_qty():
@@ -131,3 +131,11 @@ def test_t5_vz_exact_values():
                                                        cid="sR-VZ-44684d130312-1")))
     ct = L.closure(lt, allocs)
     assert (ct.exit_price, ct.pnl) == (D("48.53"), D("-0.63")) and str(ct.pnl) == "-0.63"
+
+
+def test_exit_reason_keeps_consumer_semantics():
+    lt = lot()
+    st = apply([], L.allocate_exit([lt], [], order("S", typ="stop", role="stop_loss", px="45")))
+    assert L.closure(lt, st).exit_reason == "auto_exit (stop_loss)"        # pattern discovery: auto_exit
+    bs = apply([], L.allocate_exit([lt], [], order("X", typ="market", px="51")))
+    assert L.closure(lt, bs, "sentiment -6").exit_reason == "sentiment -6"  # bot's decided reason

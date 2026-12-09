@@ -139,29 +139,56 @@ class Recorder:
                 pass
 
     def replay_journal(self, entries) -> Optional[int]:
-        """Copy journal entries into journal_events with their original
-        timestamps (idempotent: the entry id is the primary key). Returns how
-        many entries are now stored, or None if the DB couldn't be written."""
+        """Recover journal entries into the DB with their original timestamps.
+
+        * Old-format entries (every kind except 'ledger_op') are ARCHIVED only:
+          copied into journal_events with applied_at NULL - never re-executed
+          (Decision AK §8: archived/unapplied).
+        * Workstream B5: a 'ledger_op' entry carries keyed financial writes.
+          Each is APPLIED in ONE transaction together with its journal_events
+          row (applied_at set). A crash after that commit but before the local
+          journal marks it replayed just re-runs it: every write is idempotent
+          by its logical key, and the ack is idempotent by the entry id.
+          An op that breaks a ledger invariant is archived unapplied, with the
+          error, for review - never forced.
+        Returns how many entries are now stored, or None if the DB couldn't be
+        written (nothing is acknowledged; the journal keeps them pending)."""
         if not self.enabled:
             return 0
+        from . import ledger_b
+
         try:
             conn = self._psycopg2.connect(self.database_url, connect_timeout=5)
         except Exception as exc:  # noqa: BLE001
             self.healthy, self.last_error = False, str(exc)
             return None
+        archive = """
+            INSERT INTO journal_events (id, journaled_at, kind, payload)
+            VALUES (%(id)s, %(ts)s, %(kind)s, %(payload)s::jsonb)
+            ON CONFLICT (id) DO NOTHING
+        """
         try:
-            with conn:
-                with conn.cursor() as cur:
-                    for e in entries:
-                        cur.execute(
-                            """
-                            INSERT INTO journal_events (id, journaled_at, kind, payload)
-                            VALUES (%(id)s, %(ts)s, %(kind)s, %(payload)s::jsonb)
-                            ON CONFLICT (id) DO NOTHING
-                            """,
-                            dict(id=e["id"], ts=e["ts"], kind=e["kind"],
-                                 payload=json.dumps(e.get("payload"), default=str)),
-                        )
+            for e in entries:
+                if e.get("kind") == "ledger_op":
+                    try:
+                        with conn:
+                            with conn.cursor() as cur:
+                                ledger_b.apply_journal_entry(cur, e)
+                        continue
+                    except (ValueError, RuntimeError, KeyError, TypeError,
+                            self._psycopg2.IntegrityError, self._psycopg2.DataError) as exc:
+                        # Invariant breach / malformed op: archive, don't apply.
+                        logger.error("LEDGER OP NOT APPLIED (archived for review) %s: %s", e.get("id"), exc)
+                        payload = dict(e.get("payload") or {}, apply_error=str(exc))
+                        with conn:
+                            with conn.cursor() as cur:
+                                cur.execute(archive, dict(id=e["id"], ts=e["ts"], kind=e["kind"],
+                                                          payload=json.dumps(payload, default=str)))
+                        continue
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(archive, dict(id=e["id"], ts=e["ts"], kind=e["kind"],
+                                                  payload=json.dumps(e.get("payload"), default=str)))
             return len(entries)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Journal replay failed: %s", exc)
@@ -172,6 +199,37 @@ class Recorder:
                 conn.close()
             except Exception:  # noqa: BLE001
                 pass
+
+    def apply_ledger_ops(self, ops) -> bool:
+        """Workstream B: apply keyed financial ops in ONE transaction. If the DB
+        can't take them, they are journaled locally as one critical 'ledger_op'
+        entry (durable without the DB) and applied by replay_journal on
+        recovery. Returns True if applied now."""
+        from . import ledger_b
+
+        if not self.enabled or not ops:
+            return False
+        payload = {"ops": ledger_b.ops_to_json(ops), "critical": True}
+        try:
+            conn = self._psycopg2.connect(self.database_url, connect_timeout=5)
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        ledger_b.apply_ops(cur, payload["ops"])
+                return True
+            finally:
+                conn.close()
+        except (ValueError, RuntimeError, self._psycopg2.IntegrityError, self._psycopg2.DataError) as exc:
+            logger.error("LEDGER OP REFUSED (invariant): %s", exc)
+            if self.journal is not None:
+                self.journal.append("ledger_op_refused", dict(payload, error=str(exc)))
+            return False
+        except Exception as exc:  # noqa: BLE001
+            self._note_critical_failure(exc)
+            if self.journal is not None:
+                self.journal.append("ledger_op", payload)
+            logger.warning("Ledger ops journaled for replay (DB unavailable): %s", exc)
+            return False
 
     # ---- Reliability v3 (2G): critical vs non-critical writes -------------
     # Critical = trading state the bot relies on (trades, closed_trades,
