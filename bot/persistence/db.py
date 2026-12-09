@@ -175,6 +175,9 @@ class Recorder:
                             with conn.cursor() as cur:
                                 ledger_b.apply_journal_entry(cur, e)
                         continue
+                    except ledger_b.Retryable as exc:
+                        logger.info("Journaled ledger op %s not applicable yet; kept pending: %s", e.get("id"), exc)
+                        return None
                     except (ValueError, RuntimeError, KeyError, TypeError,
                             self._psycopg2.IntegrityError, self._psycopg2.DataError) as exc:
                         # Invariant breach / malformed op: archive, don't apply.
@@ -182,8 +185,27 @@ class Recorder:
                         payload = dict(e.get("payload") or {}, apply_error=str(exc))
                         with conn:
                             with conn.cursor() as cur:
-                                cur.execute(archive, dict(id=e["id"], ts=e["ts"], kind=e["kind"],
-                                                          payload=json.dumps(payload, default=str)))
+                                cur.execute(archive + " RETURNING id",
+                                            dict(id=e["id"], ts=e["ts"], kind=e["kind"],
+                                                 payload=json.dumps(payload, default=str)))
+                                if cur.fetchone() is None:
+                                    # The id already exists. Already archived unapplied: nothing
+                                    # new. Exists as APPLIED with a different payload: keep THIS
+                                    # failure as its own unresolved record (once per payload) -
+                                    # never lost behind ON CONFLICT.
+                                    import uuid as _uuid
+                                    rp = json.dumps(dict(payload, original_journal_id=e["id"]), default=str)
+                                    cur.execute("SELECT applied_at IS NOT NULL FROM journal_events WHERE id = %s",
+                                                (e["id"],))
+                                    applied_row = cur.fetchone()[0]
+                                    cur.execute("SELECT 1 FROM journal_events WHERE kind = 'ledger_op_refused' "
+                                                "AND payload = %s::jsonb", (rp,))
+                                    if not applied_row or cur.fetchone():
+                                        continue
+                                    cur.execute(archive, dict(
+                                        id=str(_uuid.uuid4()), ts=e["ts"], kind="ledger_op_refused",
+                                        payload=json.dumps(dict(payload, original_journal_id=e["id"]),
+                                                           default=str)))
                         continue
                 with conn:
                     with conn.cursor() as cur:
@@ -237,13 +259,21 @@ class Recorder:
             logger.warning("Ledger schema check failed: %s", exc)
             return None
 
-    def journal_ledger_ops(self, ops) -> None:
+    def journal_ledger_ops(self, ops) -> str:
         """Keep keyed financial ops durably without touching the DB (used
         while the required schema is incomplete); applied by replay later."""
         from . import ledger_b
 
-        if self.journal is not None and ops:
+        if not ops:
+            return "applied"
+        try:
+            if self.journal is None:
+                raise RuntimeError("no journal configured")
             self.journal.append("ledger_op", {"ops": ledger_b.ops_to_json(ops), "critical": True})
+            return "journaled"
+        except Exception as exc:  # noqa: BLE001
+            logger.critical("Ledger ops could not be journaled (%s); kept pending", exc)
+            return "failed"
 
     def unresolved_ledger_ops(self):
         """Decision AL §5: new-version financial events that were NOT applied
@@ -288,39 +318,71 @@ class Recorder:
             logger.warning("Ledger allocation read failed: %s", exc)
             return None
 
-    def apply_ledger_ops(self, ops) -> bool:
-        """Workstream B: apply keyed financial ops in ONE transaction. If the DB
-        can't take them, they are journaled locally as one critical 'ledger_op'
-        entry (durable without the DB) and applied by replay_journal on
-        recovery. Returns True if applied now."""
+    # Decision AM §3: explicit outcomes (never a bare bool).
+    APPLIED, JOURNALED, REFUSED, RETRYABLE, FAILED = "applied", "journaled", "refused", "retryable", "failed"
+
+    def apply_ledger_ops(self, ops) -> str:
+        """Workstream B: apply keyed financial ops in ONE transaction.
+          applied   - committed now (details in self.last_ledger_result)
+          journaled - DB unavailable; durably handed to the local journal as one
+                      critical 'ledger_op' (applied by replay_journal later)
+          refused   - invariant breach / contradiction: archived as UNRESOLVED
+                      (DB, else local journal); entries blocked; never applied
+          retryable - not applicable yet (e.g. row awaiting replay); nothing
+                      written, caller keeps the work and retries
+          failed    - could neither apply nor durably journal: caller keeps it."""
         from . import ledger_b
 
+        self.last_ledger_result = None
         if not self.enabled or not ops:
-            return False
+            return self.FAILED
         payload = {"ops": ledger_b.ops_to_json(ops), "critical": True}
         try:
             conn = self._psycopg2.connect(self.database_url, connect_timeout=5)
-            try:
-                with conn:
-                    with conn.cursor() as cur:
-                        ledger_b.apply_ops(cur, payload["ops"])
-                return True
-            finally:
-                conn.close()
-        except (ValueError, RuntimeError, self._psycopg2.IntegrityError, self._psycopg2.DataError) as exc:
-            # Decision AL §5: preserve durably (DB first, local journal as the
-            # fallback), mark UNRESOLVED; the ledger entry-blocker and its
-            # critical alert take it from there.
-            logger.error("LEDGER OP REFUSED (invariant) - UNRESOLVED financial recovery: %s", exc)
-            if not self._archive_refused(dict(payload, apply_error=str(exc))) and self.journal is not None:
-                self.journal.append("ledger_op_refused", dict(payload, apply_error=str(exc)))
-            return False
         except Exception as exc:  # noqa: BLE001
-            self._note_critical_failure(exc)
-            if self.journal is not None:
-                self.journal.append("ledger_op", payload)
-            logger.warning("Ledger ops journaled for replay (DB unavailable): %s", exc)
-            return False
+            return self._journal_ledger(payload, exc)
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    self.last_ledger_result = ledger_b.apply_ops(cur, payload["ops"])
+            return self.APPLIED
+        except ledger_b.Retryable as exc:
+            self.last_ledger_result = {"retryable": str(exc)}
+            logger.info("Ledger ops not applicable yet (will retry): %s", exc)
+            return self.RETRYABLE
+        except (ValueError, RuntimeError, self._psycopg2.IntegrityError, self._psycopg2.DataError) as exc:
+            # Decision AL §5 / AM §3: preserve durably (DB first, local journal
+            # as the fallback), UNRESOLVED; the ledger entry-blocker and its
+            # critical alert take it from there.
+            self.last_ledger_result = {"error": str(exc)}
+            logger.critical("LEDGER OP REFUSED - UNRESOLVED financial recovery: %s", exc)
+            if not self._archive_refused(dict(payload, apply_error=str(exc))):
+                try:
+                    if self.journal is None:
+                        raise RuntimeError("no journal")
+                    self.journal.append("ledger_op_refused", dict(payload, apply_error=str(exc)))
+                except Exception as jexc:  # noqa: BLE001
+                    logger.critical("Refused ledger op could not be preserved anywhere: %s", jexc)
+            return self.REFUSED
+        except Exception as exc:  # noqa: BLE001
+            return self._journal_ledger(payload, exc)
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _journal_ledger(self, payload, exc) -> str:
+        self._note_critical_failure(exc)
+        try:
+            if self.journal is None:
+                raise RuntimeError("no journal configured")
+            self.journal.append("ledger_op", payload)
+        except Exception as jexc:  # noqa: BLE001
+            logger.critical("Ledger ops could not be applied (%s) NOR journaled (%s); kept pending", exc, jexc)
+            return self.FAILED
+        logger.warning("Ledger ops journaled for replay (DB unavailable): %s", exc)
+        return self.JOURNALED
 
     # ---- Reliability v3 (2G): critical vs non-critical writes -------------
     # Critical = trading state the bot relies on (trades, closed_trades,

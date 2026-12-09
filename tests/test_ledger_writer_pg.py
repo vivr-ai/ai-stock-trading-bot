@@ -145,7 +145,9 @@ def test_buys_before_the_boundary_are_not_lots_and_nothing_is_invented(env):
     b.add("S1", "sell", "filled", "1", "1", "48.53", "2026-12-04T16:30:21Z")
     res = w.on_exit("VZ", ["S1"], hint="x")
     t, c = rows(url)
-    assert c == [] and t == [("S1", D("48.53"), True, None)] and res["problems"]   # flagged, not forced
+    assert c == [] and t == [("S1", D("48.53"), True, None)] and res["outstanding"] == {"S1": "1"}
+    assert w.state["pending"]["S1"]["outstanding"] == "1"            # kept, explicitly outstanding
+    assert w.entry_blocker()[0] is True                                # flagged, not forced
 
 
 def test_partial_exits_then_completion_close_once_with_vwap(env):

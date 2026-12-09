@@ -58,7 +58,7 @@ def test_partially_applied_schema_is_detected_column_by_column(pg_url):
     with psycopg2.connect(url) as c, c.cursor() as cur:               # e.g. an older candidate's schema
         cur.execute("ALTER TABLE trades ADD COLUMN ledger_key TEXT")   # column but NO unique index
     m = missing(url)
-    assert "trades.ledger_key" not in m and any(x.startswith("index ux_trades_ledger_key") for x in m)
+    assert "trades.ledger_key" not in m and "unique index on trades(ledger_key) WHERE ledger_key IS NOT NULL" in m
 
 
 def test_invalid_or_non_unique_index_counts_as_missing(pg_url):
@@ -67,7 +67,35 @@ def test_invalid_or_non_unique_index_counts_as_missing(pg_url):
     with psycopg2.connect(url) as c, c.cursor() as cur:
         cur.execute("DROP INDEX ux_closed_trades_entry_order_id")
         cur.execute("CREATE INDEX ux_closed_trades_entry_order_id ON closed_trades (entry_order_id)")
-    assert missing(url) == ["index ux_closed_trades_entry_order_id (not unique/valid)"]
+    assert missing(url) == ["unique index on closed_trades(entry_order_id) WHERE entry_order_id IS NOT NULL"]
+
+
+@pytest.mark.parametrize("bad_ddl", [
+    # right name, wrong table
+    "CREATE UNIQUE INDEX ux_trades_ledger_key ON closed_trades (ledger_version) WHERE ledger_version IS NOT NULL",
+    # right table, wrong column
+    "CREATE UNIQUE INDEX ux_trades_ledger_key ON trades (order_id) WHERE ledger_key IS NOT NULL",
+    # right column, wrong predicate
+    "CREATE UNIQUE INDEX ux_trades_ledger_key ON trades (ledger_key) WHERE action = 'sell'",
+    # expression index
+    "CREATE UNIQUE INDEX ux_trades_ledger_key ON trades (lower(ledger_key)) WHERE ledger_key IS NOT NULL",
+    # extra column
+    "CREATE UNIQUE INDEX ux_trades_ledger_key ON trades (ledger_key, action) WHERE ledger_key IS NOT NULL",
+])
+def test_index_validated_by_table_columns_and_predicate_not_name(pg_url, bad_ddl):
+    url = fresh(pg_url, legacy=False)
+    with psycopg2.connect(url) as c, c.cursor() as cur:
+        cur.execute("DROP INDEX ux_trades_ledger_key")
+        cur.execute(bad_ddl)
+    assert missing(url) == ["unique index on trades(ledger_key) WHERE ledger_key IS NOT NULL"]
+
+
+def test_equivalent_index_under_another_name_is_accepted(pg_url):
+    url = fresh(pg_url, legacy=False)
+    with psycopg2.connect(url) as c, c.cursor() as cur:
+        cur.execute("DROP INDEX ux_trades_ledger_key")
+        cur.execute("CREATE UNIQUE INDEX some_other_name ON trades (ledger_key) WHERE (ledger_key IS NOT NULL)")
+    assert missing(url) == []
 
 
 def test_writer_refuses_incomplete_schema_journals_and_blocks_entries(pg_url, tmp_path):
@@ -78,7 +106,7 @@ def test_writer_refuses_incomplete_schema_journals_and_blocks_entries(pg_url, tm
     w = LedgerWriter(Broker(), r, "s", str(tmp_path / "l.json"), clock=lambda: BOUNDARY_T)
     blocked, why = w.entry_blocker()
     assert blocked and why.startswith("ledger schema incomplete")
-    assert w._apply(t5_ops()) is False                                # nothing written to the DB ...
+    assert w._apply(t5_ops()) == "journaled"                          # nothing written to the DB ...
     assert [e["kind"] for e in r.journal.entries] == ["ledger_op"]    # ... kept durably instead
     assert legacy_fp(url) == before
     with psycopg2.connect(url) as c, c.cursor() as cur:               # the migration completes later

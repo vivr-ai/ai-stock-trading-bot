@@ -101,7 +101,9 @@ def test_allocation_cumulative_no_reduction_finalised_immutable(pg_url):
         LB.upsert_allocation(cur, mk("70", "50.05", False))
         LB.upsert_allocation(cur, mk("30", "50.10", False))     # stale: ignored
         LB.upsert_allocation(cur, mk("100", "50.02", True))
-        LB.upsert_allocation(cur, mk("100", "51.00", True))     # finalised: immutable
+        assert LB.upsert_allocation(cur, mk("100", "50.02", True)) == "same"
+        with pytest.raises(LB.Contradiction):                  # AM §3: never silently ignored
+            LB.upsert_allocation(cur, mk("100", "51.00", True))
         cur.execute("SELECT qty, avg_price, finalised FROM lot_exit_allocations")
         assert cur.fetchall() == [(D(100), D("50.02"), True)]
 

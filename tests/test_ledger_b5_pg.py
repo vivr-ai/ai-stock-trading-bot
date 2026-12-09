@@ -65,7 +65,7 @@ def url(pg_url):
 def test_db_down_ops_are_journaled_then_applied_once_with_exact_values(url):
     j = J()
     down = rec("postgresql://nobody@127.0.0.1:1/none", j)
-    assert down.apply_ledger_ops(t5_ops()) is False and down.critical_failed
+    assert down.apply_ledger_ops(t5_ops()) == "journaled" and down.critical_failed
     assert [e["kind"] for e in j.entries] == ["ledger_op"]
     up = rec(url, j)
     assert up.replay_journal(j.entries) == 1
@@ -102,10 +102,10 @@ def test_crash_before_commit_applies_nothing_then_retry_succeeds(url):
 def test_sell_row_and_allocation_split_across_crash_still_closes_once(url):
     ops = t5_ops()
     r = rec(url, None)
-    assert r.apply_ledger_ops(ops[:1])                   # sell row committed, then crash
+    assert r.apply_ledger_ops(ops[:1]) == "applied"      # sell row committed, then crash
     assert counts(url)[:3] == (1, 0, 0)
-    assert r.apply_ledger_ops(ops)                       # whole set re-applied on recovery
-    assert r.apply_ledger_ops(ops)                       # and by a competing writer
+    assert r.apply_ledger_ops(ops) == "applied"          # whole set re-applied on recovery
+    assert r.apply_ledger_ops(ops) == "applied"          # and by a competing writer
     assert counts(url) == (1, 1, 1, D("48.53"), D("-0.63"))
 
 
@@ -115,7 +115,7 @@ def test_reconstruction_first_then_replay_gives_one_identical_row(url):
     j = J()
     rec("postgresql://nobody@127.0.0.1:1/none", j).apply_ledger_ops(t5_ops())
     up = rec(url, j)
-    assert up.apply_ledger_ops(t5_ops())                 # the competing (resolver) writer, first
+    assert up.apply_ledger_ops(t5_ops()) == "applied"    # the competing (resolver) writer, first
     up.replay_journal(j.entries)
     assert counts(url) == (1, 1, 1, D("48.53"), D("-0.63"))
 
@@ -178,7 +178,7 @@ def test_refused_at_apply_time_is_archived_in_the_db_and_blocks(url, tmp_path):
 
     ops = t5_ops()
     r = rec(url, J())
-    assert r.apply_ledger_ops([{"op": "alloc", "a": dict(ops[1]["a"], qty=D(2))}, ops[2]]) is False
+    assert r.apply_ledger_ops([{"op": "alloc", "a": dict(ops[1]["a"], qty=D(2))}, ops[2]]) == "refused"
     assert r.journal.entries == []                           # preserved in the DB, not just locally
     w = LedgerWriter(object(), r, "s", str(tmp_path / "l.json"))
     assert w.entry_blocker()[0] is True

@@ -66,13 +66,31 @@ class LedgerWriter:
         logger.warning("LEDGER_B schema check: OK (ledger_version %s)", L.LEDGER_VERSION)
         return True
 
-    def _apply(self, ops) -> bool:
+    def _apply(self, ops, hold: bool = True) -> str:
+        """Decision AM §3: every financial op list ends in exactly one of
+        applied / journaled (durable handover) / refused (UNRESOLVED, kept
+        locally and blocking entries) / retryable|failed (kept and retried)."""
         if not ops:
-            return True
+            return "applied"
         if not self.schema_ready():
-            self.recorder.journal_ledger_ops(ops)       # durable; applied on recovery
-            return False
-        return self.recorder.apply_ledger_ops(ops)
+            st = self.recorder.journal_ledger_ops(ops)       # durable; applied on recovery
+        else:
+            st = self.recorder.apply_ledger_ops(ops)
+        from ..persistence import ledger_b as _lb
+        if st == "refused":
+            err = (getattr(self.recorder, "last_ledger_result", None) or {}).get("error", "refused")
+            self.state.setdefault("unresolved", []).append({"ops": _lb.ops_to_json(ops), "error": err})
+            self._save()
+        elif st in ("retryable", "failed") and hold:
+            self.state.setdefault("held_ops", []).append(_lb.ops_to_json(ops))
+            self._save()
+        return st
+
+    def retry_held(self) -> None:
+        held, self.state["held_ops"] = self.state.get("held_ops", []), []
+        self._save()
+        for ops in held:
+            self._apply(ops)       # re-held if still not applicable
 
     # ---- durable pending list ------------------------------------------------
     def _load(self) -> dict:
@@ -82,6 +100,8 @@ class LedgerWriter:
         except FileNotFoundError:
             d = {}
         d.setdefault("pending", {})
+        d.setdefault("held_ops", [])
+        d.setdefault("unresolved", [])
         return d
 
     def _save(self) -> None:
@@ -112,6 +132,14 @@ class LedgerWriter:
         """(blocked, why) for Strategy.entry_blockers. Exits, protection, the
         lease and the account guard are never affected. Fails closed if the
         status can't be read. Raised as a critical alert by the strategy."""
+        local = len(self.state.get("unresolved", []))
+        outstanding = [i for i, p in self.state["pending"].items() if p.get("outstanding")]
+        if local:
+            return True, (f"{local} financial ledger event(s) refused this run - UNRESOLVED financial "
+                          "recovery, operator review required")
+        if outstanding:
+            return True, (f"exit order(s) {outstanding} have executed quantity with no eligible lot - "
+                          "OUTSTANDING financial records, operator review required")
         if not self.schema_ready():
             return True, self.schema_problem
         n = self.recorder.unresolved_ledger_ops()
@@ -144,7 +172,7 @@ class LedgerWriter:
         self._apply([{"op": "trade", "row": r}])
 
     def buy_confirmed(self, order_id: str, fill) -> None:
-        self._apply([{"op": "confirm", "row": {
+        self._apply(hold=False, ops=[{"op": "confirm", "row": {
             "action": "buy", "order_id": order_id, "price": fill.price_exact, "qty": fill.qty_exact,
             "status": fill.status}}])
 
@@ -172,6 +200,7 @@ class LedgerWriter:
 
     def sync(self) -> None:
         """Every cycle: finish whatever is pending (delayed fills, DB outage)."""
+        self.retry_held()
         for sym in sorted({p["symbol"] for p in self.state["pending"].values()}):
             if f"scan:{sym}" in self.state["pending"]:
                 self.broker_side_exit(sym)
@@ -195,7 +224,7 @@ class LedgerWriter:
 
     def _process(self, symbol: str) -> dict:
         pend = {i: p for i, p in self.state["pending"].items()
-                if p["symbol"] == symbol and not i.startswith("scan:")}
+                if p["symbol"] == symbol and not i.startswith("scan:") and not p.get("unresolved")}
         if not pend:
             return {"status": "nothing"}
         if not self.schema_ready():
@@ -203,39 +232,44 @@ class LedgerWriter:
         lots = self._lots(symbol)
         if lots is None:
             return {"status": "deferred", "why": "lots unreadable"}
-        existing = self.recorder.load_ledger_allocations([l.entry_order_id for l in lots])
-        if existing is None:
-            return {"status": "deferred", "why": "allocations unreadable"}
-        ops, done, touched, problems = [], [], set(), []
-        for oid, meta in sorted(pend.items()):
+        from ..persistence import ledger_b as _lb
+        fills, problems = [], []
+        for oid, meta in pend.items():
             f = resolve_order(self.broker, oid, self.env_tag)
             if f.state == "unknown":
-                problems.append(f"{oid}: {f.problem}")
+                problems.append(f"{oid}: {f.problem}")       # stays pending, unknown stays unknown
                 continue
-            if f.executed:
-                ops.append(self._trade_op(f, meta))
-            res = L.allocate_exit(lots, existing, f)
-            if res.problem and not res.stale:
-                problems.append(res.problem)
-            for a in res.changes:
-                ops.append({"op": "alloc", "a": dict(a.__dict__)})
-                touched.add(a.entry_order_id)
-                existing = [x for x in existing if x.key != a.key] + [a]
-            if f.complete:
-                done.append(oid)
-        hints = {meta.get("hint") for meta in pend.values() if meta.get("hint")}
-        hint = next(iter(hints)) if len(hints) == 1 else None
-        for lot in lots:
-            if lot.entry_order_id in touched:
-                ops.append({"op": "close_check", "lot": dict(lot.__dict__), "hint": hint, "extra": {}})
-        applied = self._apply(ops)
+            fills.append((f, meta))
+        # execution-time order (Decision AM §2), never id order
+        fills.sort(key=lambda fm: (L.when(fm[0].filled_at) is None, L.when(fm[0].filled_at) or 0,
+                                   fm[0].order_id))
+        ops = [self._trade_op(f, meta) for f, meta in fills if f.executed]
+        hints = {meta.get("hint") for _, meta in fills if meta.get("hint")}
+        executed = [f for f, _ in fills if f.executed]
+        if executed:
+            ops.append({"op": "allocate", "symbol": symbol, "lots": [_lb.lot_to_json(l) for l in lots],
+                        "exits": [_lb.fill_to_json(f) for f in executed],
+                        "hint": next(iter(hints)) if len(hints) == 1 else None, "extra": {}})
+        status = self._apply(ops, hold=False) if ops else "applied"
+        outstanding = (getattr(self.recorder, "last_ledger_result", None) or {}).get("outstanding", {}) \
+            if status == "applied" else {}
+        done = []
+        for f, meta in fills:
+            p = self.state["pending"][f.order_id]
+            if status == "refused":
+                p["unresolved"] = True                       # kept visible; never silently dropped
+            elif f.order_id in outstanding:
+                p["outstanding"] = outstanding[f.order_id]   # explicitly outstanding, not forced
+            elif status in ("applied", "journaled") and f.complete:
+                done.append(f.order_id)                      # applied, or durably handed over
         for oid in done:
-            self.state["pending"].pop(oid, None)   # journaled ops are applied on recovery
+            self.state["pending"].pop(oid, None)
         self._save()
-        if problems:
-            logger.error("LEDGER %s: %s", symbol, "; ".join(problems))
-        return {"status": "applied" if applied else "journaled", "ops": len(ops), "done": done,
-                "problems": problems}
+        if problems or outstanding:
+            logger.error("LEDGER %s: %s", symbol, "; ".join(problems + [f"{k} outstanding {v}"
+                                                                         for k, v in outstanding.items()]))
+        return {"status": status, "ops": len(ops), "done": done, "problems": problems,
+                "outstanding": outstanding}
 
     @staticmethod
     def _trade_op(f: OrderFill, meta: dict) -> dict:

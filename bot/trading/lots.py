@@ -227,7 +227,7 @@ def closure(lot: Lot, allocations: List[Allocation], reason_hint: Optional[str] 
     pnl = sum((a.qty * (a.avg_price - lot.avg_price) for a in mine), ZERO)
     basis = lot.avg_price * lot.qty
     parts: Dict[str, Decimal] = {}
-    for a in sorted(mine, key=lambda a: (a.filled_at or "", a.exit_order_id)):
+    for a in sorted(mine, key=lambda a: (when(a.filled_at) is None, when(a.filled_at) or 0, a.exit_order_id)):
         r = REASON.get(a.leg_role, a.leg_role)
         parts[r] = parts.get(r, ZERO) + a.qty
     reason = _reason(parts, reason_hint)

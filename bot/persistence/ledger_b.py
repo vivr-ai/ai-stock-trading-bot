@@ -13,6 +13,7 @@ anywhere on this path.
 """
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any, Dict, Optional
 
 from ..trading.lots import LEDGER_VERSION, Allocation, ClosedTrade
@@ -24,34 +25,112 @@ TRADE_COLS = ("ts", "action", "symbol", "qty", "price", "notional", "stop_price"
               "ledger_key")
 
 
-def _upsert_trade_sql(cols) -> str:
+class Contradiction(RuntimeError):
+    """Decision AM §3: two confirmed financial facts disagree. Never resolved
+    by ON CONFLICT - the transaction rolls back and the event becomes
+    UNRESOLVED financial recovery (entries blocked, operator alerted)."""
+
+
+class Retryable(RuntimeError):
+    """Not applicable yet (e.g. the row to confirm hasn't been written - it may
+    be awaiting journal replay). Never counted as success; retried later."""
+
+
+def _same(a, b) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return Decimal(str(a)) == Decimal(str(b))
+
+
+def _insert_trade_sql(cols) -> str:
     return (f"INSERT INTO trades ({', '.join(cols)}) VALUES ({', '.join('%(' + c + ')s' for c in cols)}) "
-            "ON CONFLICT (ledger_key) WHERE ledger_key IS NOT NULL DO UPDATE "
-            "SET qty = EXCLUDED.qty, price = EXCLUDED.price, notional = EXCLUDED.notional, "
-            "status = EXCLUDED.status, fill_confirmed = EXCLUDED.fill_confirmed "
-            "WHERE trades.fill_confirmed IS NOT TRUE AND EXCLUDED.fill_confirmed IS TRUE RETURNING id")
+            "ON CONFLICT (ledger_key) WHERE ledger_key IS NOT NULL DO NOTHING RETURNING id")
 
 
-# Decision AL §3: confirm a provisional row in place (never inserts, so a
-# journaled full row that is replayed later is not pre-empted by a thin one).
-CONFIRM_TRADE = """
-UPDATE trades SET price = %(price)s, qty = %(qty)s, notional = %(price)s * %(qty)s,
-       status = %(status)s, fill_confirmed = TRUE
- WHERE ledger_key = %(ledger_key)s AND fill_confirmed IS NOT TRUE
-"""
+def trade_key(action: str, order_id: str) -> str:
+    return f"{action}:{order_id}"
 
-UPSERT_ALLOCATION = """
-INSERT INTO lot_exit_allocations (entry_order_id, exit_order_id, symbol, qty, avg_price, filled_at,
-                                  leg_role, source, finalised, ledger_version)
-VALUES (%(entry_order_id)s, %(exit_order_id)s, %(symbol)s, %(qty)s, %(avg_price)s, %(filled_at)s,
-        %(leg_role)s, %(source)s, %(finalised)s, %(ledger_version)s)
-ON CONFLICT (entry_order_id, exit_order_id) DO UPDATE
-   SET qty = EXCLUDED.qty, avg_price = EXCLUDED.avg_price,
-       filled_at = COALESCE(EXCLUDED.filled_at, lot_exit_allocations.filled_at),
-       finalised = EXCLUDED.finalised, updated_at = now()
- WHERE NOT lot_exit_allocations.finalised
-   AND EXCLUDED.qty >= lot_exit_allocations.qty
-"""
+
+def upsert_trade(cur, row: Dict[str, Any]) -> Optional[int]:
+    """`row` needs action, symbol, order_id; price is the broker fill (or None
+    while provisional - never a decision or market price). Provisional ->
+    confirmed upgrades; confirmed rows are never rewritten; a confirmed row
+    that DISAGREES with a new confirmed observation raises Contradiction."""
+    r = {"qty": None, "price": None, "notional": None, "fill_confirmed": False, "dry_run": False, **row}
+    if r["fill_confirmed"] and r["price"] is None and r["qty"] not in (0, None):
+        raise ValueError("a confirmed trade row with executed quantity needs the broker fill price")
+    r["ledger_key"] = trade_key(r["action"], r["order_id"])
+    unknown = set(r) - set(TRADE_COLS)
+    if unknown:
+        raise ValueError(f"unknown trade columns {sorted(unknown)}")
+    cols = [c for c in TRADE_COLS if c in r]
+    cur.execute(_insert_trade_sql(cols), r)
+    got = cur.fetchone()
+    if got:
+        return got[0]
+    cur.execute("SELECT id, price, qty, fill_confirmed FROM trades WHERE ledger_key = %s FOR UPDATE",
+                (r["ledger_key"],))
+    tid, price, qty, confirmed = cur.fetchone()
+    if not r["fill_confirmed"]:
+        return tid                                   # provisional observation: never downgrades
+    if confirmed:
+        if not (_same(price, r["price"]) and _same(qty, r["qty"])):
+            raise Contradiction(f"trade {r['ledger_key']}: confirmed {qty} @ {price} vs new {r['qty']} @ "
+                                f"{r['price']}")
+        return tid
+    cur.execute("UPDATE trades SET qty = %(qty)s, price = %(price)s, notional = %(notional)s, "
+                "status = %(status)s, fill_confirmed = TRUE WHERE id = %(id)s",
+                dict(r, id=tid, status=r.get("status")))
+    return tid
+
+
+def confirm_trade(cur, action: str, order_id: str, price, qty, status: str) -> int:
+    """In-place confirmation of a provisional row. 0 rows updated is NOT
+    success (Decision AM added check 2): an absent row -> Retryable; an
+    already-confirmed row must match exactly, else Contradiction."""
+    key = trade_key(action, order_id)
+    cur.execute("UPDATE trades SET price = %(price)s, qty = %(qty)s, notional = %(price)s * %(qty)s, "
+                "status = %(status)s, fill_confirmed = TRUE "
+                "WHERE ledger_key = %(k)s AND fill_confirmed IS NOT TRUE",
+                dict(k=key, price=price, qty=qty, status=status))
+    if cur.rowcount == 1:
+        return 1
+    cur.execute("SELECT price, qty, fill_confirmed FROM trades WHERE ledger_key = %s FOR UPDATE", (key,))
+    row = cur.fetchone()
+    if row is None:
+        raise Retryable(f"{key}: no row to confirm yet (not written, or awaiting journal replay)")
+    if not (_same(row[0], price) and _same(row[1], qty)):
+        raise Contradiction(f"{key}: confirmed {row[1]} @ {row[0]} vs new {qty} @ {price}")
+    return 0
+
+
+def upsert_allocation(cur, a: Allocation) -> str:
+    """inserted | updated | stale | same. A finalised allocation that differs
+    from a new observation raises Contradiction."""
+    cur.execute("SELECT qty, avg_price, finalised FROM lot_exit_allocations "
+                "WHERE entry_order_id = %s AND exit_order_id = %s FOR UPDATE",
+                (a.entry_order_id, a.exit_order_id))
+    row = cur.fetchone()
+    if row is None:
+        cur.execute("INSERT INTO lot_exit_allocations (entry_order_id, exit_order_id, symbol, qty, avg_price, "
+                    "filled_at, leg_role, source, finalised, ledger_version) VALUES (%(entry_order_id)s, "
+                    "%(exit_order_id)s, %(symbol)s, %(qty)s, %(avg_price)s, %(filled_at)s, %(leg_role)s, "
+                    "%(source)s, %(finalised)s, %(ledger_version)s)", dict(a.__dict__))
+        return "inserted"
+    qty, avg, fin = row
+    if fin:
+        if _same(qty, a.qty) and _same(avg, a.avg_price):
+            return "same"
+        raise Contradiction(f"allocation {a.entry_order_id}/{a.exit_order_id}: finalised {qty} @ {avg} vs "
+                            f"new {a.qty} @ {a.avg_price}")
+    if a.qty < qty:
+        return "stale"                               # older observation: never reduces
+    cur.execute("UPDATE lot_exit_allocations SET qty = %s, avg_price = %s, finalised = %s, "
+                "filled_at = COALESCE(%s, filled_at), updated_at = now() "
+                "WHERE entry_order_id = %s AND exit_order_id = %s",
+                (a.qty, a.avg_price, a.finalised, a.filled_at, a.entry_order_id, a.exit_order_id))
+    return "updated"
+
 
 INSERT_CLOSED = """
 INSERT INTO closed_trades (symbol, qty, entry_price, exit_price, pnl, pnl_pct, exit_reason, entry_time,
@@ -65,41 +144,21 @@ RETURNING id
 """
 
 
-def trade_key(action: str, order_id: str) -> str:
-    return f"{action}:{order_id}"
-
-
-def upsert_trade(cur, row: Dict[str, Any]) -> Optional[int]:
-    """`row` needs action, symbol, order_id; price is the broker fill (or None
-    while provisional - never a decision or market price)."""
-    r = {"qty": None, "price": None, "notional": None, "fill_confirmed": False, "dry_run": False, **row}
-    if r["fill_confirmed"] and r["price"] is None and r["qty"] not in (0, None):
-        raise ValueError("a confirmed trade row with executed quantity needs the broker fill price")
-    r["ledger_key"] = trade_key(r["action"], r["order_id"])
-    cols = [c for c in TRADE_COLS if c in r]
-    unknown = set(r) - set(TRADE_COLS)
-    if unknown:
-        raise ValueError(f"unknown trade columns {sorted(unknown)}")
-    cur.execute(_upsert_trade_sql(cols), r)
-    got = cur.fetchone()
-    return got[0] if got else None
-
-
-def confirm_trade(cur, action: str, order_id: str, price, qty, status: str) -> int:
-    cur.execute(CONFIRM_TRADE, dict(ledger_key=trade_key(action, order_id), price=price, qty=qty,
-                                    status=status))
-    return cur.rowcount
-
-
-def upsert_allocation(cur, a: Allocation) -> None:
-    cur.execute(UPSERT_ALLOCATION, {**a.__dict__})
-
-
 def insert_closed(cur, ct: ClosedTrade, extra: Optional[Dict[str, Any]] = None) -> Optional[int]:
+    """One closed trade per lot. An existing one that disagrees with the
+    recomputed closure raises Contradiction (never silently kept)."""
     e = {"buy_reason": None, "sector": None, "strategy_version": None, **(extra or {})}
     cur.execute(INSERT_CLOSED, {**ct.__dict__, **e, "ledger_version": LEDGER_VERSION})
     got = cur.fetchone()
-    return got[0] if got else None
+    if got:
+        return got[0]
+    cur.execute("SELECT qty, entry_price, exit_price, pnl, exit_order_ids FROM closed_trades "
+                "WHERE entry_order_id = %s", (ct.entry_order_id,))
+    q, ep, xp, pnl, xids = cur.fetchone()
+    if not (_same(q, ct.qty) and _same(ep, ct.entry_price) and _same(xp, ct.exit_price)
+            and _same(pnl, ct.pnl) and sorted(xids or []) == sorted(ct.exit_order_ids)):
+        raise Contradiction(f"closed trade for lot {ct.entry_order_id} differs from the recomputed closure")
+    return None
 
 
 def load_allocations(cur, entry_order_ids) -> list:
@@ -165,6 +224,11 @@ def apply_ops(cur, ops) -> dict:
         elif o["op"] == "alloc":
             upsert_allocation(cur, _lots.Allocation(**_dec(o["a"])))
             done["allocs"] += 1
+        elif o["op"] == "allocate":
+            out = _allocate_in_txn(cur, o)
+            done["allocs"] += out["allocs"]
+            done["closed"] += out["closed"]
+            done.setdefault("outstanding", {}).update(out["outstanding"])
         elif o["op"] == "close_check":
             lot = _lots.Lot(**_dec({**o["lot"], "avg_price": o["lot"].get("avg_price")}))
             allocs = load_allocations(cur, [lot.entry_order_id])
@@ -179,19 +243,120 @@ def apply_ops(cur, ops) -> dict:
     return done
 
 
-ACK_APPLIED = """
-INSERT INTO journal_events (id, journaled_at, kind, payload, applied_at)
-VALUES (%(id)s, %(ts)s, %(kind)s, %(payload)s::jsonb, now())
-ON CONFLICT (id) DO UPDATE SET applied_at = now() WHERE journal_events.applied_at IS NULL
-"""
+def fill_to_json(f) -> dict:
+    return {"order_id": f.order_id, "state": f.state, "raw_status": f.raw_status,
+            "client_order_id": f.client_order_id, "symbol": f.symbol, "side": f.side,
+            "qty": _enc(f.qty), "filled_qty": _enc(f.filled_qty), "filled_avg_price": _enc(f.filled_avg_price),
+            "filled_at": f.filled_at, "leg_role": f.leg_role, "terminal": f.terminal}
+
+
+def lot_to_json(lot) -> dict:
+    return {k: _enc(v) for k, v in lot.__dict__.items()}
+
+
+def _fill_from_json(d: dict):
+    from ..trading.order_resolver import OrderFill
+    return OrderFill(order_id=d["order_id"], state=d["state"], raw_status=d.get("raw_status", ""),
+                     client_order_id=d.get("client_order_id", ""), symbol=d["symbol"], side=d.get("side", ""),
+                     qty=_D(d["qty"]) if d.get("qty") is not None else None,
+                     filled_qty=_D(d["filled_qty"]), filled_avg_price=_D(d["filled_avg_price"])
+                     if d.get("filled_avg_price") is not None else None, filled_at=d.get("filled_at"),
+                     leg_role=d.get("leg_role", "other"), terminal=bool(d.get("terminal")))
+
+
+def _allocate_in_txn(cur, o) -> dict:
+    """Decision AM §3: read, allocate, write and check in ONE transaction,
+    serialised per symbol (advisory lock) so competing writers (sync, exit
+    manager, detect_exits, replay) can't interleave. Exits are applied in
+    execution-time order. Quantity and proceeds invariants are enforced here;
+    a breach raises and rolls everything back."""
+    sym = o["symbol"]
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"ledger:{sym}",))
+    lots = [_lots.Lot(**_dec_lot(d)) for d in o["lots"]]
+    exits = sorted((_fill_from_json(d) for d in o["exits"]),
+                   key=lambda f: (_lots.when(f.filled_at) is None, _lots.when(f.filled_at) or 0, f.order_id))
+    lot_ids = [l.entry_order_id for l in lots]
+    exit_ids = [f.order_id for f in exits]
+    cur.execute("SELECT entry_order_id, exit_order_id, symbol, qty, avg_price, leg_role, filled_at::text, "
+                "finalised, source, ledger_version FROM lot_exit_allocations "
+                "WHERE symbol = %s OR entry_order_id = ANY(%s) OR exit_order_id = ANY(%s) FOR UPDATE",
+                (sym, lot_ids, exit_ids))
+    existing = [_lots.Allocation(entry_order_id=r[0], exit_order_id=r[1], symbol=r[2], qty=r[3],
+                                 avg_price=r[4], leg_role=r[5], filled_at=r[6], finalised=r[7], source=r[8],
+                                 ledger_version=r[9]) for r in cur.fetchall()]
+    out = {"allocs": 0, "closed": 0, "outstanding": {}}
+    touched = set()
+    for f in exits:
+        res = _lots.allocate_exit(lots, existing, f)
+        if res.problem and not res.stale and res.unallocated > 0:
+            out["outstanding"][f.order_id] = str(res.unallocated)
+        for a in res.changes:
+            if upsert_allocation(cur, a) in ("inserted", "updated"):
+                out["allocs"] += 1
+            existing = [x for x in existing if x.key != a.key] + [a]
+            touched.add(a.entry_order_id)
+    # invariants, inside the transaction
+    for lot in lots:
+        tot = sum((a.qty for a in existing if a.entry_order_id == lot.entry_order_id), _D(0))
+        if lot.qty is not None and tot > lot.qty:
+            raise Contradiction(f"lot {lot.entry_order_id}: allocated {tot} > lot qty {lot.qty}")
+    for f in exits:
+        mine = [a for a in existing if a.exit_order_id == f.order_id]
+        q = sum((a.qty for a in mine), _D(0))
+        if q > f.filled_qty:
+            raise Contradiction(f"exit {f.order_id}: allocated {q} > executed {f.filled_qty}")
+        prices = {a.avg_price for a in mine}
+        if len(prices) > 1:
+            raise Contradiction(f"exit {f.order_id}: its allocations carry different prices {sorted(prices)}")
+        if mine and q == f.filled_qty and f.executed and next(iter(prices)) != f.filled_avg_price:
+            raise Contradiction(f"exit {f.order_id}: allocated at {next(iter(prices))}, broker VWAP "
+                                f"{f.filled_avg_price}")
+        # proceeds conservation (order-level VWAP): sum(qty x price) == allocated qty x VWAP
+        if mine and sum((a.qty * a.avg_price for a in mine), _D(0)) != q * next(iter(prices)):
+            raise Contradiction(f"exit {f.order_id}: proceeds not conserved")
+    # every lot these exits touch is re-checked (an unchanged allocation still
+    # has to agree with any closed trade already recorded)
+    touched |= {a.entry_order_id for a in existing if a.exit_order_id in exit_ids}
+    for lot in lots:
+        if lot.entry_order_id in touched or o.get("close_all"):
+            ct = _lots.closure(lot, existing, o.get("hint"))
+            if ct is not None and insert_closed(cur, ct, o.get("extra")) is not None:
+                out["closed"] += 1
+    return out
+
+
+def _dec_lot(d: dict) -> dict:
+    r = dict(d)
+    for k in ("qty", "avg_price"):
+        if r.get(k) is not None:
+            r[k] = _D(str(r[k]))
+    return r
+
+
+def ack_applied(cur, entry) -> None:
+    """The journal acknowledgement, in the same transaction as the business
+    writes. A different payload under the same journal id is a
+    Contradiction, never silently accepted."""
+    payload = _json.dumps(entry["payload"], default=str)
+    cur.execute("INSERT INTO journal_events (id, journaled_at, kind, payload, applied_at) "
+                "VALUES (%s, %s, %s, %s::jsonb, now()) ON CONFLICT (id) DO NOTHING RETURNING id",
+                (entry["id"], entry["ts"], entry["kind"], payload))
+    if cur.fetchone():
+        return
+    cur.execute("SELECT payload = %s::jsonb, kind FROM journal_events WHERE id = %s FOR UPDATE",
+                (payload, entry["id"]))
+    same, kind = cur.fetchone()
+    if not same or kind != entry["kind"]:
+        raise Contradiction(f"journal entry {entry['id']}: stored payload differs from the replayed one")
+    cur.execute("UPDATE journal_events SET applied_at = now() WHERE id = %s AND applied_at IS NULL",
+                (entry["id"],))
 
 
 def apply_journal_entry(cur, entry) -> dict:
     """One journaled 'ledger_op' entry: business writes + applied ack in the
     caller's single transaction. Re-running it is a no-op by key."""
     done = apply_ops(cur, entry["payload"]["ops"])
-    cur.execute(ACK_APPLIED, dict(id=entry["id"], ts=entry["ts"], kind=entry["kind"],
-                                  payload=_json.dumps(entry["payload"], default=str)))
+    ack_applied(cur, entry)
     return done
 
 
@@ -203,14 +368,23 @@ REQUIRED_COLUMNS = {
                              "leg_role", "source", "finalised", "ledger_version"),
     "journal_events": ("applied_at", "resolved_at"),
 }
-REQUIRED_UNIQUE_INDEXES = ("ux_trades_ledger_key", "ux_closed_trades_entry_order_id",
-                           "lot_exit_allocations_pkey")
+# Decision AM added check 4: indexes are validated by WHAT they enforce
+# (table, exact column list, uniqueness, validity, partial predicate), never
+# by name alone.
+REQUIRED_UNIQUE = (
+    ("trades", ("ledger_key",), "ledger_key IS NOT NULL"),
+    ("closed_trades", ("entry_order_id",), "entry_order_id IS NOT NULL"),
+    ("lot_exit_allocations", ("entry_order_id", "exit_order_id"), None),
+)
+
+
+def _norm_pred(p):
+    return " ".join((p or "").replace("(", " ").replace(")", " ").split()).lower() or None
 
 
 def schema_missing(cur) -> list:
     """Everything the new-version writer depends on that is absent or not
-    usable (an index left INVALID or not unique counts as missing). Empty
-    list = complete. Read-only."""
+    usable. Empty list = complete. Read-only."""
     missing = []
     for table, cols in REQUIRED_COLUMNS.items():
         cur.execute("SELECT column_name FROM information_schema.columns "
@@ -220,12 +394,19 @@ def schema_missing(cur) -> list:
             missing.append(f"table {table}")
             continue
         missing += [f"{table}.{c}" for c in cols if c not in have]
-    cur.execute("SELECT c.relname, i.indisunique, i.indisvalid FROM pg_index i "
-                "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = ANY(%s)",
-                (list(REQUIRED_UNIQUE_INDEXES),))
-    idx = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
-    for name in REQUIRED_UNIQUE_INDEXES:
-        u, v = idx.get(name, (False, False))
-        if not (u and v):
-            missing.append(f"index {name}" + ("" if name not in idx else " (not unique/valid)"))
+    for table, cols, pred in REQUIRED_UNIQUE:
+        cur.execute(
+            """SELECT ARRAY(SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY k(attnum, n)
+                            JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                            ORDER BY k.n)::text[],
+                      i.indisunique, i.indisvalid, i.indisready, pg_get_expr(i.indpred, i.indrelid),
+                      i.indexprs IS NOT NULL
+                 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid
+                 JOIN pg_namespace ns ON ns.oid = t.relnamespace
+                WHERE t.relname = %s AND ns.nspname = current_schema()""", (table,))
+        ok = any(list(c) == list(cols) and u and v and rdy and not exprs and _norm_pred(p) == _norm_pred(pred)
+                 for c, u, v, rdy, p, exprs in cur.fetchall())
+        if not ok:
+            where = f" WHERE {pred}" if pred else ""
+            missing.append(f"unique index on {table}({', '.join(cols)}){where}")
     return missing
