@@ -25,8 +25,10 @@ executed.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -58,6 +60,9 @@ QUOTE_MAX_SPREAD = 0.01       # wider than 1% of mid = illiquid: don't price int
 MAX_DRIFT_FROM_FIRST = 0.03   # bid >3% below the first exit quote: stop chasing, escalate
 QUOTE_DEFER_ESCALATE_S = 300.0
 RESTORE_WAIT_S = 60.0         # between extra protection-sweep requests while waiting
+CANCEL_REISSUE_AFTER_S = 5.0  # a leg GET still shows open this long after the cancel: re-send ONCE
+CANCEL_TERMINAL = {"canceled", "expired", "filled", "rejected", "done_for_day", "stopped"}
+PERSIST_STATES = ("FALLBACK_CANCEL", "SELLING", "UNCERTAIN")
 
 
 @dataclass
@@ -80,6 +85,14 @@ class Exit:
     quote_bad_since: Optional[float] = None
     restore_at: Optional[float] = None
     history: List[dict] = field(default_factory=list)
+    # Workstream A (L20): the fallback's own bookkeeping. cancel_at is set
+    # ONCE per fallback attempt and never reset by re-entry; cancel_ids are
+    # the orders we asked Alpaca to cancel, each confirmed by its own GET.
+    cancel_ids: List[str] = field(default_factory=list)
+    cancel_reissued: List[str] = field(default_factory=list)
+    no_reprice: bool = False              # adopted a replacement during fallback: never price again
+    restored_ref: Optional[str] = None    # set when rebuilt from the exit store after a restart
+    ref: Optional[str] = None             # position reference (entry order) this exit belongs to
 
 
 class ExitManager:
@@ -89,7 +102,8 @@ class ExitManager:
                  on_closed: Optional[Callable[[str, str, Optional[dict]], None]] = None,
                  clock: Callable[[], float] = time.time,
                  market_open: Optional[Callable[[], bool]] = None,
-                 market_tz: str = "America/New_York"):
+                 market_tz: str = "America/New_York",
+                 store: Optional["ExitStore"] = None):
         from zoneinfo import ZoneInfo
 
         self.broker, self.alerts, self.env_tag = broker, alerts, env_tag
@@ -103,6 +117,8 @@ class ExitManager:
         self.market_open = market_open or (lambda: _regular_hours(datetime.now(tz)))
         self.exits: Dict[str, Exit] = {}
         self._stop = threading.Event()
+        self.store = store
+        self._restore_from_store()
 
     # ---- public ------------------------------------------------------------------
     def request(self, symbol: str, reason: str) -> str:
@@ -226,6 +242,20 @@ class ExitManager:
             v = self._read(sym)
             if v is None:
                 return self._defer(e, "broker unreadable after resolving")
+        if e.restored_ref is not None:
+            if e.restored_ref != self._ref(v):
+                # The stored fallback belonged to an earlier position: forget it.
+                self._note(e, EXIT_REQUESTED, "stored exit state was for an earlier position; starting afresh")
+                self._reset_fallback(e)
+            e.restored_ref = None
+        # Workstream A (L20) state guard: once the fallback has started, the
+        # take-profit/reprice path is never entered again from a (possibly
+        # stale) order-history snapshot. The fallback has its own branch with
+        # per-order confirmation and a one-shot deadline.
+        if e.state == FALLBACK_CANCEL:
+            return self._in_fallback(e, v, now)
+        if e.state == SELLING and not v["x"]:
+            return self._selling_unseen(e, v, now)
         if v["pending"]:
             return   # replace/cancel in flight at Alpaca: wait, never stack a request
         stop_cov = sum(max(0.0, (o.get("qty") or 0.0) - (o.get("filled_qty") or 0.0)) for o in v["working"]
@@ -318,6 +348,11 @@ class ExitManager:
         if e.state == EXIT_WORKING and mine:
             if now - (e.priced_at or now) < PRICE_WAIT_S:
                 return
+            if e.no_reprice:
+                # Adopted during the fallback (a replacement Alpaca had already
+                # accepted): never price again; the limit stays live, stop held.
+                return self._escalate(e, f"{e.symbol}: adopted replacement {e.last_cid} unfilled after "
+                                         f"{PRICE_WAIT_S:.0f} s; no new price is sent after a fallback")
             if e.prices >= MAX_PRICES:
                 if e.state != ESCALATED:
                     self._escalate(e, f"{e.symbol}: marketable limit unfilled after {e.prices} prices; "
@@ -369,17 +404,100 @@ class ExitManager:
 
     # ---- fallback: cancel -> confirm -> sell ------------------------------------------
     def _fallback_cancel(self, e: Exit, v: dict, now: float, why: str = "no usable take-profit leg") -> None:
-        if e.state != FALLBACK_CANCEL:
-            self._note(e, FALLBACK_CANCEL, why)
+        if e.state == FALLBACK_CANCEL:
+            return self._in_fallback(e, v, now)
+        if e.cancel_at is None:
+            e.cancel_at = now          # one-shot: never reset by re-entry (L20)
+        e.cancel_ids = [o["id"] for o in v["working"] if o.get("id")]
+        e.cancel_reissued = []
+        e.ref = self._ref(v)
+        self._note(e, FALLBACK_CANCEL, why)
+        for o in v["working"]:
+            try:
+                self.broker.cancel_order_once(o["id"], f"fallback cancel {e.symbol}")
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Fallback cancel of %s failed: %s", o.get("id"), exc)
+
+    def _in_fallback(self, e: Exit, v: dict, now: float) -> None:
+        """FALLBACK_CANCEL, every later step. Sell only when EVERY cancelled
+        order is confirmed final by its own GET and Alpaca has released the
+        shares (qty_available covers the position) - two independent sources.
+        Unknown or contradictory answers are waited on; when the one-shot
+        deadline passes, the exit becomes UNCERTAIN (alert, no sell). A
+        replacement Alpaca accepted just before the cancel is adopted, with no
+        new price."""
+        if e.cancel_at is None:
             e.cancel_at = now
-            for o in v["working"]:
+        verdict, detail = self._confirm_cancels(e, v, now)
+        if verdict == "adopt":
+            return self._adopt_from_fallback(e, detail)
+        if verdict == "confirmed":
+            if v["avail"] + 1e-6 >= v["qty"]:
+                return self._sell(e, v, now)
+            detail = (f"orders confirmed final but only {v['avail']:g} of {v['qty']:g} shares released "
+                      "(contradictory broker state)")
+        if now - e.cancel_at > CANCEL_CONFIRM_S:
+            return self._uncertain_cancel(e, f"{detail}; {CANCEL_CONFIRM_S:.0f} s after the cancel")
+
+    def _confirm_cancels(self, e: Exit, v: dict, now: float):
+        """-> ("confirmed" | "waiting", why) or ("adopt", order)."""
+        ids = list(e.cancel_ids)
+        # Anything working that we did NOT ask to cancel (a new leg) blocks the sell.
+        others = [o for o in v["working"] if o.get("id") not in ids and o.get("status") not in PENDING]
+        get = getattr(self.broker, "order_snapshot", None)
+        if get is None:   # no per-order read available: fall back to the history view only
+            if v["working"]:
+                return "waiting", f"{len(v['working'])} order(s) still working"
+            return "confirmed", ""
+        waiting = []
+        for oid in ids:
+            snap = get(oid)
+            if not snap.ok or not snap.data:
+                waiting.append(f"{oid}: unreadable")
+                continue
+            o = snap.data
+            st = (o.get("status") or "").lower()
+            if st in CANCEL_TERMINAL:
+                continue
+            if st == "replaced":
+                new_id = o.get("replaced_by")
+                nsnap = get(new_id) if new_id else None
+                if nsnap is None or not nsnap.ok or not nsnap.data:
+                    waiting.append(f"{oid}: replaced by {new_id}, replacement unreadable")
+                    continue
+                n = nsnap.data
+                nst = (n.get("status") or "").lower()
+                if nst in CANCEL_TERMINAL:
+                    continue
+                if nst in WORKING_STATUSES and (n.get("client_order_id") or "").startswith(
+                        f"{self.env_tag}R-{e.symbol}-"):
+                    return "adopt", n
+                waiting.append(f"{oid}: replaced by {new_id} ({nst})")
+                continue
+            waiting.append(f"{oid}: {st or 'unknown status'}")
+            if (st in WORKING_STATUSES and st not in PENDING and oid not in e.cancel_reissued
+                    and now - (e.cancel_at or now) >= CANCEL_REISSUE_AFTER_S):
+                e.cancel_reissued.append(oid)       # re-sent at most once, only for a confirmed-open leg
                 try:
-                    self.broker.cancel_order_once(o["id"], f"fallback cancel {e.symbol}")
+                    self.broker.cancel_order_once(oid, f"fallback cancel (re-sent once) {e.symbol}")
                 except Exception as exc:  # noqa: BLE001
-                    logger.error("Fallback cancel of %s failed: %s", o.get("id"), exc)
-            return
-        if v["working"] and now - (e.cancel_at or now) > CANCEL_CONFIRM_S:
-            return self._uncertain_cancel(e, f"{len(v['working'])} order(s) still working 20 s after cancel")
+                    logger.error("Re-sent cancel of %s failed: %s", oid, exc)
+        if others:
+            waiting.append(f"new working order(s) {[o.get('id') for o in others]}")
+        if waiting:
+            return "waiting", "; ".join(waiting)
+        return "confirmed", ""
+
+    def _adopt_from_fallback(self, e: Exit, n: dict) -> None:
+        cid = n.get("client_order_id")
+        e.last_cid, e.priced_at, e.no_reprice = cid, self.clock(), True
+        self._reset_fallback(e)
+        self._note(e, EXIT_WORKING, f"replacement {cid} was accepted before the cancel; adopted, "
+                                    "no new price will be sent")
+
+    @staticmethod
+    def _reset_fallback(e: Exit) -> None:
+        e.cancel_at, e.cancel_ids, e.cancel_reissued = None, [], []
 
     def _uncertain_cancel(self, e: Exit, why: str) -> None:
         # Never sell while a leg may still be live: that is how an oversell happens.
@@ -418,6 +536,24 @@ class ExitManager:
             except Exception as exc:  # noqa: BLE001
                 logger.error("Cancel of unfilled exit %s failed: %s", x.get("id"), exc)
 
+    def _selling_unseen(self, e: Exit, v: dict, now: float) -> None:
+        """SELLING, but the history snapshot shows no working exit sell. Never
+        reprice from here: ask Alpaca about OUR sell by its client ID."""
+        if not e.last_cid:
+            return self._restore(e, "fallback sell has no client ID on record")
+        snap = self.broker.order_by_client_id(e.last_cid)
+        if not snap.ok:
+            return self._defer(e, f"exit sell {e.last_cid} unreadable")
+        o = snap.data
+        if o is None:
+            return self._restore(e, f"fallback sell {e.last_cid} not found at Alpaca")
+        st = (o.get("status") or "").lower()
+        if st in WORKING_STATUSES:
+            return self._selling(e, dict(v, x=[o]), now)
+        if st == "filled":
+            return            # position read lags the fill: the next step closes it
+        return self._restore(e, f"fallback sell {e.last_cid} ended {st} without completing")
+
     # ---- protection hand-back, uncertainty, closing --------------------------------------
     def _restore(self, e: Exit, why: str, count: bool = True) -> None:
         if count:
@@ -438,12 +574,15 @@ class ExitManager:
         # goes straight back to repricing.
         e.prices, e.rejects, e.priced_at, e.cancel_at, e.sell_at, e.partial_since = 0, 0, None, None, None, None
         e.first_bid = None
+        e.cancel_ids, e.cancel_reissued, e.no_reprice = [], [], False
+        self._persist()
 
     def _resolve_uncertain(self, e: Exit, v: dict) -> bool:
         u = e.uncertain
         u["sweeps"] += 1
         if u["kind"] == "cancel":
-            if not v["working"]:
+            verdict, _ = self._confirm_cancels(e, v, self.clock())
+            if verdict == "confirmed" and v["avail"] + 1e-6 >= v["qty"]:
                 e.uncertain = None
                 self.alerts.resolve(f"exit_uncertain:{e.symbol}", f"{e.symbol}: cancels confirmed; exit resumes.")
                 e.state = FALLBACK_CANCEL
@@ -483,6 +622,7 @@ class ExitManager:
             self.alerts.resolve(key, f"{e.symbol}: position closed.")
         self._note(e, RECONCILED, "ledger written from the fill")
         self.exits.pop(e.symbol, None)
+        self._persist()
 
     def _escalate(self, e: Exit, why: str) -> None:
         if e.state != ESCALATED:
@@ -519,19 +659,63 @@ class ExitManager:
                 "position": p, "orders": orders, "working": working, "x": x, "tp": tp,
                 "foreign": foreign, "pending": [o for o in working if o.get("status") in PENDING]}
 
-    def _next_cid(self, e: Exit, v: dict, kind: str) -> Optional[str]:
+    @staticmethod
+    def _ref(v: dict) -> str:
         entry = next((o for o in v["orders"] if o.get("side") == "buy" and o.get("status") == "filled"),
                      None)
-        ref = position_ref(entry.get("id") if entry else None, v["position"])
+        return position_ref(entry.get("id") if entry else None, v["position"])
+
+    def _next_cid(self, e: Exit, v: dict, kind: str) -> Optional[str]:
+        ref = self._ref(v)
+        e.ref = ref
         prefix = prefix_for(self.env_tag, kind, e.symbol, ref)
         used, _ = attempts_at_broker(v["orders"], prefix)
         return order_id(self.env_tag, kind, e.symbol, ref, used + 1)
+
+    # ---- restart safety: the fallback's deadline survives a restart ----------------------
+    def _persist(self) -> None:
+        if self.store is None:
+            return
+        recs = {}
+        for sym, x in self.exits.items():
+            if x.state in PERSIST_STATES:
+                recs[sym] = {"state": x.state, "reason": x.reason, "requested_at": x.requested_at,
+                             "cancel_at": x.cancel_at, "cancel_ids": x.cancel_ids, "last_cid": x.last_cid,
+                             "sell_at": x.sell_at, "ref": getattr(x, "ref", None),
+                             "uncertain": x.uncertain, "failed_exits": x.failed_exits}
+        try:
+            self.store.save(recs)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Exit state store write failed: %s", exc)
+
+    def _restore_from_store(self) -> None:
+        if self.store is None:
+            return
+        try:
+            recs = self.store.load() or {}
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Exit state store unreadable (starting without it): %s", exc)
+            return
+        for sym, r in recs.items():
+            e = Exit(sym, r.get("reason") or "restored", r.get("requested_at") or self.clock(),
+                     state=r.get("state") or FALLBACK_CANCEL)
+            e.cancel_at, e.cancel_ids = r.get("cancel_at"), list(r.get("cancel_ids") or [])
+            e.last_cid, e.sell_at, e.uncertain = r.get("last_cid"), r.get("sell_at"), r.get("uncertain")
+            e.failed_exits = int(r.get("failed_exits") or 0)
+            e.ref = r.get("ref")
+            e.restored_ref = r.get("ref")
+            e.history.append({"at": self.clock(), "from": None, "to": e.state,
+                              "why": "restored after restart (deadline kept)"})
+            self.exits[sym] = e
+            logger.warning("Exit %s restored after restart in %s (cancel deadline from %s kept)",
+                           sym, e.state, e.cancel_at)
 
     def _note(self, e: Exit, state: str, why: str) -> None:
         old, e.state = e.state, state
         row = {"at": self.clock(), "from": old, "to": state, "why": why}
         e.history.append(row)
         logger.warning("Exit %s: %s -> %s (%s)", e.symbol, old, state, why)
+        self._persist()
         try:
             self.journal("exit_transition", {"symbol": e.symbol, "reason": e.reason, **row})
         except Exception as exc:  # noqa: BLE001
@@ -562,3 +746,28 @@ def _regular_hours(t: datetime) -> bool:
         return False
     m = t.hour * 60 + t.minute
     return 9 * 60 + 30 <= m < 16 * 60
+
+
+class ExitStore:
+    """Tiny JSON file holding in-flight fallback exits (state, the one-shot
+    cancel deadline, cancelled order IDs, the sell's client ID). Written
+    atomically on every transition; read once at start-up."""
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def load(self) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def save(self, recs: dict) -> None:
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(recs, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)

@@ -8,8 +8,13 @@ entry gate, and reconciliation.
 
 Operator-triggered, never self-scheduling:
     STAGING_TEST_ENTRIES_ENABLED=true
-    STAGING_TEST_ENTRY_REQUEST=<request id>:<SYMBOL>:<minutes to hold>
+    STAGING_TEST_ENTRY_REQUEST=<request id>:<SYMBOL>:<minutes to hold>[:direct]
         e.g.  t01:VZ:20  -> one share of VZ; exit requested 20 min after the fill
+        Workstream A/B test hook (Decision AI §7, L24): the optional 4th field
+        `direct` sends the test exit through the bot's OWN sell path
+        (`_do_sell` -> close_position, the legacy/production route) instead of
+        the exit manager. Off unless that field is given; same staging,
+        account, symbol, 1-share and one-use guards as every test entry.
 A request ID is used once, ever (state on the staging volume). A new test
 needs a new ID. Kill switch: STAGING_TEST_ENTRIES_KILL=true or the file
 <state dir>/KILL - no new entry from that moment; an open test position is
@@ -111,14 +116,19 @@ class TestEntryRunner:
         if not raw:
             return None
         parts = raw.split(":")
-        if len(parts) != 3:
-            raise TestEntryRefused(f"bad STAGING_TEST_ENTRY_REQUEST {raw!r} (want id:SYMBOL:minutes)")
+        if len(parts) not in (3, 4):
+            raise TestEntryRefused(f"bad STAGING_TEST_ENTRY_REQUEST {raw!r} (want id:SYMBOL:minutes[:direct])")
         rid, sym, mins = parts[0].strip(), parts[1].strip().upper(), float(parts[2])
+        direct = False
+        if len(parts) == 4:
+            if parts[3].strip().lower() != "direct":
+                raise TestEntryRefused(f"unknown 4th field {parts[3]!r} (only 'direct' is allowed)")
+            direct = True
         if sym not in TEST_SYMBOLS:
             raise TestEntryRefused(f"{sym} is not a test symbol {TEST_SYMBOLS}")
         if not 1 <= mins <= 240:
             raise TestEntryRefused("hold minutes must be 1-240")
-        return {"id": rid, "symbol": sym, "hold_min": mins}
+        return {"id": rid, "symbol": sym, "hold_min": mins, "direct": direct}
 
     # ---- the one call per cycle --------------------------------------------------
     def tick(self) -> str:
@@ -244,15 +254,19 @@ class TestEntryRunner:
                 return "holding"
             a["phase"] = "exiting"
             self._save()
-            self._event("test_exit_request", request=a["id"], symbol=sym)
+            self._event("test_exit_request", request=a["id"], symbol=sym,
+                        path="bot_sell_direct" if a.get("direct") else "exit_manager")
             from types import SimpleNamespace
             sent = SimpleNamespace(score=0.0, label="test", article_count=0, rationale="TEST exit",
                                    positive_count=0, negative_count=0)
-            self.strategy._do_sell(sym, sent, f"TEST exit {a['id']}", entry_path="TEST")
+            self.strategy._do_sell(sym, sent, f"TEST exit {a['id']}", entry_path="TEST",
+                                   bypass_exit_manager=bool(a.get("direct")))
             return "exit requested"
         if a["phase"] == "exiting":
             if qty <= 0 and not working:
                 return self._finish(a, "closed by the exit")
+            if a.get("direct"):
+                return "exiting"       # the bot's own sell was sent once; never re-sent by the hook
             xm = getattr(self.strategy, "exit_manager", None)
             if xm is None or sym not in xm.exits:
                 from types import SimpleNamespace

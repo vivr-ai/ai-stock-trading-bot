@@ -87,6 +87,17 @@ class FakeAlpaca:
             return BrokerSnapshot(False, None, "timeout")
         return BrokerSnapshot(True, [dict(o) for o in sorted(self.orders, key=lambda o: -o["n"])], "")
 
+    def order_snapshot(self, oid):
+        # Per-order GET (Workstream A). Tests can override: get_override[oid] = dict | "unreadable".
+        self.calls.append(("get", oid))
+        ov = getattr(self, "get_override", {}).get(oid)
+        if ov == "unreadable":
+            return BrokerSnapshot(False, None, "timeout")
+        if ov is not None:
+            return BrokerSnapshot(True, dict(ov), "")
+        o = next((o for o in self.orders if o["id"] == oid), None)
+        return BrokerSnapshot(True, dict(o) if o else None, "")
+
     def order_by_client_id(self, cid):
         o = next((o for o in self.orders if o["client_order_id"] == cid), None)
         return BrokerSnapshot(True, dict(o) if o else None, "")

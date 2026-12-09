@@ -16,6 +16,11 @@ Faults
   sell_lost[:n]             exit sell NOT sent, outcome unknown             test 6B
   restore_reject[:n]        protective OCO -> rejected                      test 14
   read_errors[:n]           positions/orders reads fail                     broker outage
+  history_stale[:n]         after the first fallback cancel, the symbol's   L20 (Workstream A)
+                            order-history read returns the PRE-cancel
+                            snapshot for n reads. Observation path only:
+                            nothing is sent, positions stay live, and it is
+                            spent after n reads (one use).
   kill_at:<STATE>           process exits right after entering STATE       test 12
   db_outage:<start_min>-<end_min>
                             every NEW database connection (bot recorder AND
@@ -41,7 +46,7 @@ from ..trading.alpaca_client import OrderOutcomeUnknown, OrderRejected
 logger = logging.getLogger(__name__)
 
 KNOWN = {"replace_reject", "replace_drop_response", "sell_reject", "sell_drop_response", "sell_lost",
-         "restore_reject", "read_errors", "kill_at", "db_outage", "db_outage_recorder"}
+         "restore_reject", "read_errors", "history_stale", "kill_at", "db_outage", "db_outage_recorder"}
 
 
 class FaultInjector:
@@ -90,6 +95,9 @@ class FaultInjector:
         orig_submit = getattr(broker, "submit_order_once", None)
         orig_oco = getattr(broker, "submit_oco_once", None)
         orig_pos = getattr(broker, "positions_snapshot", None)
+        orig_hist = getattr(broker, "symbol_orders_snapshot", None)
+        orig_cancel = getattr(broker, "cancel_order_once", None)
+        stale = {"last": {}, "frozen": None}     # symbol -> last snapshot; (symbol, snapshot) once armed
 
         def replace_order_once(order_id, limit_price, client_order_id, what):
             if inj._take("replace_reject"):
@@ -129,7 +137,27 @@ class FaultInjector:
                 return BrokerSnapshot(False, None, "injected read error")
             return orig_pos()
 
+        def symbol_orders_snapshot(symbol, after_iso=None):
+            fz = stale["frozen"]
+            if fz is not None and fz[0] == symbol and inj._take("history_stale"):
+                inj._fire("history_stale", symbol)
+                return fz[1]
+            snap = orig_hist(symbol, after_iso)
+            if snap.ok and inj.counts.get("history_stale", 0) > 0 and stale["frozen"] is None:
+                stale["last"][symbol] = snap
+            return snap
+
+        def cancel_order_once(order_id, what):
+            if inj.counts.get("history_stale", 0) > 0 and stale["frozen"] is None:
+                for sym, snap in stale["last"].items():
+                    if any(o.get("id") == order_id for o in (snap.data or [])):
+                        stale["frozen"] = (sym, snap)    # arm once, with the pre-cancel view
+                        break
+            return orig_cancel(order_id, what)
+
         for name, orig, fn in (("replace_order_once", orig_replace, replace_order_once),
+                               ("symbol_orders_snapshot", orig_hist, symbol_orders_snapshot),
+                               ("cancel_order_once", orig_cancel, cancel_order_once),
                                ("submit_order_once", orig_submit, submit_order_once),
                                ("submit_oco_once", orig_oco, submit_oco_once),
                                ("positions_snapshot", orig_pos, positions_snapshot)):

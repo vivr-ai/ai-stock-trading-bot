@@ -2297,7 +2297,8 @@ class SentimentStrategy:
             market_regime=lot.get("market_regime"), strategy_version=lot.get("strategy_version"),
         )
 
-    def _do_sell(self, symbol, sentiment, reason, entry_path: str = "sentiment_momentum") -> bool:
+    def _do_sell(self, symbol, sentiment, reason, entry_path: str = "sentiment_momentum",
+                 bypass_exit_manager: bool = False) -> bool:
         """Close `symbol`. Returns True if a close was submitted (or simulated
         in dry-run), False if it was skipped or failed - callers must only do
         their exit bookkeeping (mark_exit / sector_counts / stats.sells) on
@@ -2390,6 +2391,10 @@ class SentimentStrategy:
         # while the stop stays held. While the flag is off this path is
         # skipped and close_position runs exactly as before.
         xm = getattr(self, "exit_manager", None)
+        if bypass_exit_manager:
+            # Staging test hook only (TestEntryRunner `direct` request, Decision AI §7):
+            # exercise the bot's own close_position sell path (L24).
+            xm = None
         if xm is not None:
             state = xm.request(symbol, reason)
             self.recorder.record_decision(

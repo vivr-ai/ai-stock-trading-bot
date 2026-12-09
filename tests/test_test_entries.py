@@ -54,7 +54,9 @@ def make(tmp_path, env=None, **kw):
     rec = SimpleNamespace(record_trade=lambda **k: sold.append(("trade", k)))
     strat = SimpleNamespace(cfg=SimpleNamespace(risk=SimpleNamespace(stop_loss_pct=10.0, take_profit_pct=20.0)),
                             recorder=rec, exit_manager=None,
-                            _do_sell=lambda sym, s, reason, entry_path="": sold.append(("sell", sym, reason)))
+                            _do_sell=lambda sym, s, reason, entry_path="", bypass_exit_manager=False:
+                            sold.append(("sell", sym, reason) if not bypass_exit_manager
+                                        else ("sell_direct", sym, reason)))
     journal = []
     args = dict(env=env if env is not None else dict(STAGING), state_dir=str(tmp_path), account_verified=True,
                 universe=["AAPL", "MSFT"], protection=p, lease_ok=lambda: True,
@@ -166,3 +168,34 @@ def test_production_deployment_ignores_the_flag(cfg_env, tmp_path):
     cfg_env.setenv("STAGING_TEST_ENTRY_REQUEST", "t01:VZ:5")
     broker, _, _, strategy, _ = main.build(load_config("nonexistent.ini"))
     assert strategy.test_entries is None
+
+
+# Workstream A/B test hook (Decision AI §7): the bot's own sell path, one use.
+def test_direct_request_uses_the_bots_own_sell_path_once(tmp_path):
+    t = make(tmp_path, env={"BOT_ENVIRONMENT": "staging", "STAGING_TEST_ENTRY_REQUEST": "t20:VZ:1:direct"})
+    assert t.r.tick() == "entered"
+    t.b.positions["VZ"] = {"qty": 1.0}
+    t.p.tracks["VZ"] = SimpleNamespace(state="PROTECTED")
+    t.r.tick()
+    t.c.t += 61
+    assert t.r.tick() == "exit requested" and t.sold[-1] == ("sell_direct", "VZ", "TEST exit t20")
+    n = len(t.sold)
+    for _ in range(3):
+        assert t.r.tick() == "exiting"
+    assert len(t.sold) == n                         # never re-sent by the hook
+    ev = [pl for k, pl in t.journal if k == "test_exit_request"][0]
+    assert ev["path"] == "bot_sell_direct"
+    t.b.positions.clear()
+    assert t.r.tick() == "closed"
+    assert t.r.tick() == "request already used"
+
+
+@pytest.mark.parametrize("req", ["t21:VZ:1:market", "t21:VZ:1:direct:x"])
+def test_direct_request_rejects_anything_else(tmp_path, req):
+    t = make(tmp_path, env={"BOT_ENVIRONMENT": "staging", "STAGING_TEST_ENTRY_REQUEST": req})
+    assert t.r.tick() == "refused" and t.b.buys == []
+
+
+def test_direct_hook_refused_outside_staging(tmp_path):
+    with pytest.raises(te.TestEntryRefused, match="staging"):
+        make(tmp_path, env={"BOT_ENVIRONMENT": "production", "STAGING_TEST_ENTRY_REQUEST": "t22:VZ:1:direct"})

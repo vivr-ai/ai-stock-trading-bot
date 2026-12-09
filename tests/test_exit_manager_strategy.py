@@ -57,3 +57,15 @@ def test_managed_exit_ledger_uses_fill_price_and_skips_fills_that_are_not_ours()
     assert logged[0][3] == 99.5
     closed = [k for n, k in s.recorder.calls if n == "record_closed_trade"][0]
     assert closed["exit_price"] == 99.5 and closed["exit_reason"] == "sentiment"
+
+
+def test_test_hook_bypass_uses_the_bots_own_sell_even_with_the_exit_manager_on():
+    s = make(em.REPRICING)
+    s.exit_manager = SimpleNamespace(request=lambda sym, reason: (_ for _ in ()).throw(
+        AssertionError("exit manager must not be used by the direct test hook")))
+    called = []
+    s.broker.close_position = lambda sym: called.append(sym)        # returns None -> failure branch
+    s.broker.last_order_problem = "x"
+    s.protection = None
+    assert s._do_sell("VZ", SENT, "TEST exit t20", entry_path="TEST", bypass_exit_manager=True) is False
+    assert called == ["VZ"]

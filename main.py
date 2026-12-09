@@ -250,7 +250,7 @@ def build(cfg):
     # submission of any kind unless the lease is verified.
     strategy.exit_manager = None
     if rel.exit_manager_enabled:
-        from bot.reliability.exit_manager import ExitManager
+        from bot.reliability.exit_manager import ExitManager, ExitStore
 
         _j = getattr(strategy, "journal", None)
         strategy.exit_manager = ExitManager(
@@ -260,6 +260,11 @@ def build(cfg):
             journal=(lambda kind, payload: _j.append(kind, payload)) if _j is not None else None,
             on_closed=strategy._record_managed_exit,
             market_tz=cfg.schedule.market_timezone,
+            # Workstream A: the fallback's one-shot cancel deadline and
+            # cancelled order IDs survive a process restart (same volume as
+            # the journal).
+            store=ExitStore(os.path.normpath(os.path.join(rel.journal_dir or "logs", "..", "exit_state",
+                                                          "exits.json"))),
         )
         if strategy.protection is not None:
             strategy.protection.hold_off = strategy.exit_manager.holds_protection
