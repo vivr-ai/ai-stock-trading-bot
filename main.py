@@ -270,7 +270,7 @@ def build(cfg):
             _xm_hold = strategy.exit_manager.holds_protection
             # Decision AL §6: also hold off while a direct test sell is in flight.
             strategy.protection.hold_off = (
-                lambda sym, pos, orders: strategy.direct_sell_in_progress(sym) or _xm_hold(sym, pos, orders))
+                lambda sym, pos, orders: strategy.direct_sell_in_progress(sym, pos, orders) or _xm_hold(sym, pos, orders))
             # Review 13 Nov: one owner per recovery - while an exit is active the
             # exit manager owns the position, the protection manager stands back.
             strategy.protection.exit_owns = strategy.exit_manager.owns_recovery

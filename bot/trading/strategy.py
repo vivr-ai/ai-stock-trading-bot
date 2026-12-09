@@ -2346,19 +2346,30 @@ class SentimentStrategy:
             market_regime=lot.get("market_regime"), strategy_version=lot.get("strategy_version"),
         )
 
-    DIRECT_SELL_HOLD_S = 180.0
+    DIRECT_SELL_HOLD_S = 120.0     # never beyond the approved 2-minute protection-gap boundary
 
-    def direct_sell_in_progress(self, symbol: str, *_args) -> bool:
-        """Decision AL §6: while the direct test sell for `symbol` is in flight
-        (bounded), the protection manager holds off and the exit manager is not
-        engaged, exactly as during an exit-manager fallback sell."""
+    def direct_sell_in_progress(self, symbol: str, position=None, orders=None) -> bool:
+        """Decision AL §6 / AM added check 1: hold protection off for a direct
+        test sell ONLY while the broker shows our own direct sell (sX-<symbol>)
+        still working, and never longer than 2 minutes. No broker evidence (no
+        order list, the sell was rejected, a restart lost the marker) -> no
+        hold: protection restores as normal."""
         started = self.__dict__.get("_direct_sells", {}).get(symbol)
         if started is None:
             return False
         if time.monotonic() - started > self.DIRECT_SELL_HOLD_S:
             self._direct_sells.pop(symbol, None)
             return False
-        return True
+        if orders is None:
+            return False
+        from .alpaca_client import WORKING_STATUSES as _W
+        tag = getattr(self.broker, "env_tag", "p")
+        return any(o.get("symbol") == symbol and o.get("side") == "sell" and o.get("status") in _W
+                   and (o.get("client_order_id") or "").startswith(f"{tag}X-{symbol}-") for o in orders)
+
+    def direct_sell_marked(self, symbol: str) -> bool:
+        started = self.__dict__.get("_direct_sells", {}).get(symbol)
+        return started is not None and time.monotonic() - started <= self.DIRECT_SELL_HOLD_S
 
     def _after_exit_housekeeping(self, symbol: str, reason: str) -> None:
         self.recorder.record_notification(type_="trade_executed", title=f"SELL {symbol}", message=reason)
@@ -2473,7 +2484,7 @@ class SentimentStrategy:
                 return False
             xm = None
             direct[symbol] = time.monotonic()
-        elif symbol in direct and self.direct_sell_in_progress(symbol):
+        elif symbol in direct and self.direct_sell_marked(symbol):
             # A direct test sell is in flight: no competing exit-manager exit.
             logger.warning("SELL %s not started: a direct test sell is already in progress", symbol)
             return False
@@ -2493,6 +2504,8 @@ class SentimentStrategy:
             return underway
 
         order = self.broker.close_position(symbol)
+        if order is None and bypass_exit_manager:
+            direct.pop(symbol, None)      # failed/rejected close: nothing to wait for
         if order is None:
             problem = getattr(self.broker, "last_order_problem", None) or "close_position returned no order"
             unknown = "OUTCOME UNKNOWN" in str(problem)

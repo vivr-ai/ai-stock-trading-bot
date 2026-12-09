@@ -118,16 +118,12 @@ def test_direct_sell_refused_while_the_exit_manager_owns_the_exit():
     assert s._do_sell("VZ", SENT, "TEST exit t20", entry_path="TEST", bypass_exit_manager=True) is False
 
 
-def test_exit_manager_not_engaged_while_a_direct_sell_is_in_flight_and_protection_holds_off():
+def test_exit_manager_not_engaged_while_a_direct_sell_is_in_flight():
     s = make(em.REPRICING)
     s.exit_manager.exits = {}
-    s.broker.close_position = lambda sym: None          # sell outcome pending/failed: marker set first
-    s.broker.last_order_problem = "x"
-    s.protection = None
-    s._do_sell("VZ", SENT, "TEST exit t20", entry_path="TEST", bypass_exit_manager=True)
-    assert s.direct_sell_in_progress("VZ")
+    s._direct_sells = {"VZ": __import__("time").monotonic()}
     asked = []
     s.exit_manager.request = lambda sym, reason: asked.append(sym)
     assert s._do_sell("VZ", SENT, "sentiment -6") is False and asked == []
     s._direct_sells["VZ"] -= s.DIRECT_SELL_HOLD_S + 1   # bounded: expires
-    assert not s.direct_sell_in_progress("VZ")
+    assert not s.direct_sell_marked("VZ")
