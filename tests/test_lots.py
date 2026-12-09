@@ -139,3 +139,55 @@ def test_exit_reason_keeps_consumer_semantics():
     assert L.closure(lt, st).exit_reason == "auto_exit (stop_loss)"        # pattern discovery: auto_exit
     bs = apply([], L.allocate_exit([lt], [], order("X", typ="market", px="51")))
     assert L.closure(lt, bs, "sentiment -6").exit_reason == "sentiment -6"  # bot's decided reason
+
+
+# ---- Decision AL §4: allocation verification (order-level VWAP convention) ----
+def _proceeds(allocs, exit_id):
+    return sum(a.qty * a.avg_price for a in allocs if a.exit_order_id == exit_id)
+
+
+def test_al4_partial_execution_across_two_lots_with_vwap_progression_conserves_qty_and_proceeds():
+    a = lot("A", qty="60", px="10", at="2026-11-01T00:00:00Z")
+    b = lot("B", qty="40", px="11", at="2026-11-02T00:00:00Z")
+    allocs = apply([], L.allocate_exit([a, b], [], order("X", qty="100", fq="30", px="10.00",
+                                                         status="partially_filled", typ="market")))
+    assert [(x.entry_order_id, x.qty, x.avg_price) for x in allocs] == [("A", D(30), D("10.00"))]
+    # executions continue at different prices: cumulative 100 @ VWAP 10.30
+    allocs = apply(allocs, L.allocate_exit([a, b], allocs, order("X", qty="100", fq="100", px="10.30",
+                                                                 typ="market")))
+    got = sorted((x.entry_order_id, x.qty, x.avg_price, x.finalised) for x in allocs)
+    assert got == [("A", D(60), D("10.30"), True), ("B", D(40), D("10.30"), True)]   # A re-priced, not stale
+    assert sum(x.qty for x in allocs) == D(100)                                      # qty conserved
+    assert _proceeds(allocs, "X") == D(100) * D("10.30")                             # proceeds conserved
+    ca, cb = L.closure(a, allocs), L.closure(b, allocs)
+    assert ca.pnl + cb.pnl == D(100) * D("10.30") - (D(60) * D(10) + D(40) * D(11))  # total P/L exact
+
+
+def test_al4_no_closure_while_the_average_can_still_move():
+    a = lot("A", qty="30", px="10")
+    allocs = apply([], L.allocate_exit([a], [], order("X", qty="100", fq="30", px="10.0",
+                                                      status="partially_filled", typ="market")))
+    assert sum(x.qty for x in allocs) == a.qty and L.closure(a, allocs) is None      # qty complete, not final
+
+
+def test_al4_finalised_order_is_immutable_even_if_a_later_read_differs():
+    a, b = lot("A", qty="60", px="10"), lot("B", qty="40", px="11", at="2026-12-02T00:00:00Z")
+    allocs = apply([], L.allocate_exit([a, b], [], order("X", qty="100", fq="100", px="10.30", typ="market")))
+    res = L.allocate_exit([a, b], allocs, order("X", qty="100", fq="100", px="10.99", typ="market"))
+    assert res.stale and res.changes == [] and _proceeds(allocs, "X") == D("1030.00")
+
+
+def test_al4_two_exit_orders_two_lots_conservation_without_double_counting():
+    a = lot("A", qty="50", px="20", at="2026-11-01T00:00:00Z")
+    b = lot("B", qty="50", px="21", at="2026-11-02T00:00:00Z")
+    allocs = apply([], L.allocate_exit([a, b], [], order("X1", qty="70", fq="70", px="22.10", typ="market")))
+    allocs = apply(allocs, L.allocate_exit([a, b], allocs, order("X2", qty="30", fq="30", px="19.90",
+                                                                 typ="market")))
+    per = {(x.entry_order_id, x.exit_order_id): x.qty for x in allocs}
+    assert per == {("A", "X1"): D(50), ("B", "X1"): D(20), ("B", "X2"): D(30)}
+    assert _proceeds(allocs, "X1") == D(70) * D("22.10") and _proceeds(allocs, "X2") == D(30) * D("19.90")
+    total_pnl = L.closure(a, allocs).pnl + L.closure(b, allocs).pnl
+    assert total_pnl == (D(70) * D("22.10") + D(30) * D("19.90")) - (D(50) * D(20) + D(50) * D(21))
+    # re-observing either order changes nothing (no double counting)
+    for oid, fq, px in (("X1", "70", "22.10"), ("X2", "30", "19.90")):
+        assert L.allocate_exit([a, b], allocs, order(oid, qty=fq, fq=fq, px=px, typ="market")).changes == []

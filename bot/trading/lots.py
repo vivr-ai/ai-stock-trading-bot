@@ -21,6 +21,25 @@ Allocation (AK §5, the chosen approach - "controlled cumulative updates"):
     immutable (corrections only via the governed C mechanism);
   * never more than a lot's quantity, never more than the exit order's
     executed quantity - an excess is reported as unallocated, not forced.
+
+PRICE CONVENTION (Decision AL §4) - order-level average, NOT execution-level
+FIFO. When one exit order executes at several prices and its quantity is
+split across lots, every lot's share of that order carries the order's
+cumulative broker VWAP; the bot does not claim which individual execution
+closed which lot (Alpaca does not attribute executions to lots). Quantities
+are FIFO by lot; prices are per exit ORDER. Consequences, all tested:
+  * quantity conservation: sum of allocations of an order = its executed qty
+    (unless reported unallocated);
+  * proceeds conservation: sum(qty x price) over an order's allocations =
+    executed qty x VWAP = the broker's proceeds for that order, exactly;
+  * while the order is working, a new observation re-prices ALL of that
+    order's (non-final) allocations at the new cumulative VWAP, so earlier
+    allocations never keep a stale average;
+  * a lot can only close when every allocation is final (exit order
+    terminal), so a closed trade never uses an average that can still move.
+An execution-level FIFO split could give lot A the earlier executions' prices
+and lot B the later ones; the per-lot P/L would differ from ours, the total
+would not.
 Closure: a closed trade exists only when the entry order is terminal, the
 lot's confirmed allocations sum to its quantity and every one is finalised.
 """
