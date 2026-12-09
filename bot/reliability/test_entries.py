@@ -216,14 +216,19 @@ class TestEntryRunner:
         self._event("test_entry_fill", request=req["id"], symbol=req["symbol"], order_id=order.order_id,
                     requested_price=req["ask"], fill_price=fill.price, fill_qty=fill.qty,
                     status=fill.status, confirmed=fill.confirmed)
-        self.strategy.recorder.record_trade(
-            action="buy", symbol=req["symbol"], qty=fill.qty,
-                price=fill.price if (fill.confirmed or getattr(self.strategy, 'ledger', None) is None) else None,
-                notional=fill.notional if (fill.confirmed or getattr(self.strategy, 'ledger', None) is None) else None,
-            sentiment=None, stop_price=stop, take_profit=tp, reason=f"TEST entry {req['id']}",
-            rationale="staging test entry (exit-system validation)", dry_run=False,
-            order_id=order.order_id, status=fill.status, sector="TEST", entry_path="TEST",
-            requested_price=req["ask"], fill_confirmed=fill.confirmed)
+        ledger = getattr(self.strategy, "ledger", None)
+        if ledger is not None:
+            ledger.buy_recorded(dict(
+                symbol=req["symbol"], stop_price=stop, take_profit=tp, reason=f"TEST entry {req['id']}",
+                rationale="staging test entry (exit-system validation)", dry_run=False,
+                order_id=order.order_id, sector="TEST", entry_path="TEST", requested_price=req["ask"]), fill)
+        else:
+            self.strategy.recorder.record_trade(
+                action="buy", symbol=req["symbol"], qty=fill.qty, price=fill.price, notional=fill.notional,
+                sentiment=None, stop_price=stop, take_profit=tp, reason=f"TEST entry {req['id']}",
+                rationale="staging test entry (exit-system validation)", dry_run=False,
+                order_id=order.order_id, status=fill.status, sector="TEST", entry_path="TEST",
+                requested_price=req["ask"], fill_confirmed=fill.confirmed)
         self.state["active"]["phase"] = "awaiting_protection"
         self._save()
         return "entered"

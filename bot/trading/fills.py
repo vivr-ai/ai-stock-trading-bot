@@ -26,7 +26,10 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Callable, Optional
+
+from .order_resolver import dec
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +60,17 @@ class EntryFill:
     qty: float               # broker filled_qty when confirmed, else requested_qty
     status: str              # broker status as last seen ("unknown" if never read)
     confirmed: bool          # broker reported a final status; price/qty are the broker's
+    # Decision AL §3: the broker's exact figures (Decimal, parsed from the
+    # broker's own strings) for the financial record. Set only when
+    # confirmed; the float fields above stay for runtime use (risk, state).
+    price_exact: Optional[Decimal] = None
+    qty_exact: Optional[Decimal] = None
+
+    @property
+    def notional_exact(self) -> Optional[Decimal]:
+        if self.price_exact is None or self.qty_exact is None:
+            return None
+        return self.price_exact * self.qty_exact
 
     @property
     def filled(self) -> bool:
@@ -78,10 +92,13 @@ def fill_from_order(order: Optional[dict], requested_price: float, requested_qty
     fap = _num(order.get("filled_avg_price"))
     if status in FINAL_STATUSES:
         if fq > 0 and fap:
-            return EntryFill(requested_price, requested_qty, fap, fq, status, True)
+            return EntryFill(requested_price, requested_qty, fap, fq, status, True,
+                             price_exact=dec(order.get("filled_avg_price")),
+                             qty_exact=dec(order.get("filled_qty")))
         if fq <= 0:
             # Final with nothing filled (rejected / canceled before any fill).
-            return EntryFill(requested_price, requested_qty, requested_price, 0.0, status, True)
+            return EntryFill(requested_price, requested_qty, requested_price, 0.0, status, True,
+                             price_exact=None, qty_exact=Decimal(0))
     # Not final (or a final status with an inconsistent fill): provisional.
     return EntryFill(requested_price, requested_qty, requested_price, requested_qty, status or "unknown", False)
 

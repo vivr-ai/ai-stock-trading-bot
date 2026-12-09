@@ -2179,17 +2179,30 @@ class SentimentStrategy:
                                   sentiment, plan.stop_price, plan.take_profit_price,
                                   tagged_reason, dry_run=False, order_id=order.order_id,
                                   status=fill.status, entry_path=entry_path)
-            self.recorder.record_trade(
-                action="buy", symbol=symbol, qty=fill.qty,
-                price=fill.price if (fill.confirmed or getattr(self, 'ledger', None) is None) else None,
-                notional=fill.notional if (fill.confirmed or getattr(self, 'ledger', None) is None) else None,
-                sentiment=sentiment, stop_price=plan.stop_price, take_profit=plan.take_profit_price,
-                reason=tagged_reason, rationale=sentiment.rationale, dry_run=False,
-                order_id=order.order_id, status=fill.status,
-                sector=sector_of(symbol), market_regime=market_regime, entry_path=entry_path,
-                strategy_version=self.version_provider.current_version(),
-                requested_price=plan.price, fill_confirmed=fill.confirmed,
-            )
+            ledger = getattr(self, "ledger", None)
+            if ledger is not None:
+                # Decision AL §3: exact broker Decimals; provisional price NULL.
+                ledger.buy_recorded(dict(
+                    symbol=symbol, stop_price=plan.stop_price, take_profit=plan.take_profit_price,
+                    sentiment_score=getattr(sentiment, "score", None),
+                    sentiment_label=getattr(sentiment, "label", None),
+                    headline_count=getattr(sentiment, "article_count", None),
+                    positive_headlines=getattr(sentiment, "positive_count", None),
+                    negative_headlines=getattr(sentiment, "negative_count", None),
+                    reason=tagged_reason, rationale=sentiment.rationale, dry_run=False,
+                    order_id=order.order_id, sector=sector_of(symbol), market_regime=market_regime,
+                    entry_path=entry_path, strategy_version=self.version_provider.current_version(),
+                    requested_price=plan.price), fill)
+            else:
+                self.recorder.record_trade(
+                    action="buy", symbol=symbol, qty=fill.qty, price=fill.price, notional=fill.notional,
+                    sentiment=sentiment, stop_price=plan.stop_price, take_profit=plan.take_profit_price,
+                    reason=tagged_reason, rationale=sentiment.rationale, dry_run=False,
+                    order_id=order.order_id, status=fill.status,
+                    sector=sector_of(symbol), market_regime=market_regime, entry_path=entry_path,
+                    strategy_version=self.version_provider.current_version(),
+                    requested_price=plan.price, fill_confirmed=fill.confirmed,
+                )
             self.recorder.record_decision(
                 symbol=symbol, decision="buy", reason=tagged_reason, sentiment_score=sentiment.score,
                 sentiment_label=sentiment.label, headline_count=sentiment.article_count,
@@ -2268,7 +2281,11 @@ class SentimentStrategy:
             f = fill_from_order(snap.data, req, q)
             if not f.confirmed:
                 continue
-            self.recorder.confirm_entry_fill(order_id=oid, price=f.price, qty=f.qty, status=f.status)
+            ledger = getattr(self, "ledger", None)
+            if ledger is not None:
+                ledger.buy_confirmed(oid, f)          # exact Decimals (Decision AL §3)
+            else:
+                self.recorder.confirm_entry_fill(order_id=oid, price=f.price, qty=f.qty, status=f.status)
             if f.qty > 0:
                 self.state.update_open_fill(sym, f.price, f.qty)
             else:

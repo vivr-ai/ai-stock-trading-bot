@@ -17,18 +17,27 @@ from typing import Any, Dict, Optional
 
 from ..trading.lots import LEDGER_VERSION, Allocation, ClosedTrade
 
-UPSERT_TRADE = """
-INSERT INTO trades (action, symbol, qty, price, notional, stop_price, take_profit, reason, rationale,
-                    dry_run, order_id, status, sector, entry_path, requested_price, fill_confirmed,
-                    ledger_key)
-VALUES (%(action)s, %(symbol)s, %(qty)s, %(price)s, %(notional)s, %(stop_price)s, %(take_profit)s,
-        %(reason)s, %(rationale)s, false, %(order_id)s, %(status)s, %(sector)s, %(entry_path)s,
-        %(requested_price)s, %(fill_confirmed)s, %(ledger_key)s)
-ON CONFLICT (ledger_key) WHERE ledger_key IS NOT NULL DO UPDATE
-   SET qty = EXCLUDED.qty, price = EXCLUDED.price, notional = EXCLUDED.notional,
-       status = EXCLUDED.status, fill_confirmed = EXCLUDED.fill_confirmed
- WHERE trades.fill_confirmed IS NOT TRUE AND EXCLUDED.fill_confirmed IS TRUE
-RETURNING id
+TRADE_COLS = ("ts", "action", "symbol", "qty", "price", "notional", "stop_price", "take_profit",
+              "sentiment_score", "sentiment_label", "headline_count", "positive_headlines",
+              "negative_headlines", "reason", "rationale", "dry_run", "order_id", "status", "sector",
+              "market_regime", "entry_path", "strategy_version", "requested_price", "fill_confirmed",
+              "ledger_key")
+
+
+def _upsert_trade_sql(cols) -> str:
+    return (f"INSERT INTO trades ({', '.join(cols)}) VALUES ({', '.join('%(' + c + ')s' for c in cols)}) "
+            "ON CONFLICT (ledger_key) WHERE ledger_key IS NOT NULL DO UPDATE "
+            "SET qty = EXCLUDED.qty, price = EXCLUDED.price, notional = EXCLUDED.notional, "
+            "status = EXCLUDED.status, fill_confirmed = EXCLUDED.fill_confirmed "
+            "WHERE trades.fill_confirmed IS NOT TRUE AND EXCLUDED.fill_confirmed IS TRUE RETURNING id")
+
+
+# Decision AL §3: confirm a provisional row in place (never inserts, so a
+# journaled full row that is replayed later is not pre-empted by a thin one).
+CONFIRM_TRADE = """
+UPDATE trades SET price = %(price)s, qty = %(qty)s, notional = %(price)s * %(qty)s,
+       status = %(status)s, fill_confirmed = TRUE
+ WHERE ledger_key = %(ledger_key)s AND fill_confirmed IS NOT TRUE
 """
 
 UPSERT_ALLOCATION = """
@@ -63,15 +72,23 @@ def trade_key(action: str, order_id: str) -> str:
 def upsert_trade(cur, row: Dict[str, Any]) -> Optional[int]:
     """`row` needs action, symbol, order_id; price is the broker fill (or None
     while provisional - never a decision or market price)."""
-    r = {"qty": None, "price": None, "notional": None, "stop_price": None, "take_profit": None,
-         "reason": None, "rationale": None, "status": None, "sector": None, "entry_path": None,
-         "requested_price": None, "fill_confirmed": False, **row}
-    if r["fill_confirmed"] and r["price"] is None:
-        raise ValueError("a confirmed trade row needs the broker fill price")
+    r = {"qty": None, "price": None, "notional": None, "fill_confirmed": False, "dry_run": False, **row}
+    if r["fill_confirmed"] and r["price"] is None and r["qty"] not in (0, None):
+        raise ValueError("a confirmed trade row with executed quantity needs the broker fill price")
     r["ledger_key"] = trade_key(r["action"], r["order_id"])
-    cur.execute(UPSERT_TRADE, r)
+    cols = [c for c in TRADE_COLS if c in r]
+    unknown = set(r) - set(TRADE_COLS)
+    if unknown:
+        raise ValueError(f"unknown trade columns {sorted(unknown)}")
+    cur.execute(_upsert_trade_sql(cols), r)
     got = cur.fetchone()
     return got[0] if got else None
+
+
+def confirm_trade(cur, action: str, order_id: str, price, qty, status: str) -> int:
+    cur.execute(CONFIRM_TRADE, dict(ledger_key=trade_key(action, order_id), price=price, qty=qty,
+                                    status=status))
+    return cur.rowcount
 
 
 def upsert_allocation(cur, a: Allocation) -> None:
@@ -140,6 +157,10 @@ def apply_ops(cur, ops) -> dict:
     for o in ops:
         if o["op"] == "trade":
             upsert_trade(cur, _dec(o["row"]))
+            done["trades"] += 1
+        elif o["op"] == "confirm":
+            r = _dec(o["row"])
+            confirm_trade(cur, r["action"], r["order_id"], r["price"], r["qty"], r["status"])
             done["trades"] += 1
         elif o["op"] == "alloc":
             upsert_allocation(cur, _lots.Allocation(**_dec(o["a"])))

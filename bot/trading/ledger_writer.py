@@ -80,6 +80,32 @@ class LedgerWriter:
         self.recorder.apply_ledger_ops([op])
         self.on_exit(symbol, [order_id], hint=reason, entry_path=entry_path)
 
+    # ---- buys (Decision AL §3: exact precision, durable like every financial write) ----
+    def buy_recorded(self, row: dict, fill) -> None:
+        """The buy's trades row. Confirmed -> the broker's exact Decimal fill;
+        provisional -> price/notional NULL (the decision price stays only in
+        requested_price). Journaled as a ledger_op if the DB is down."""
+        r = dict(row)
+        r["action"] = "buy"
+        r.setdefault("ts", datetime.now(timezone.utc).isoformat())   # survives journaling
+        r["requested_price"] = Decimal(str(r["requested_price"])) if r.get("requested_price") is not None \
+            else None
+        for k in ("stop_price", "take_profit"):
+            if r.get(k) is not None:
+                r[k] = Decimal(str(r[k]))
+        if fill.confirmed:
+            r.update(price=fill.price_exact, qty=fill.qty_exact, notional=fill.notional_exact,
+                     fill_confirmed=True, status=fill.status)
+        else:
+            r.update(price=None, notional=None, qty=Decimal(str(fill.requested_qty)), fill_confirmed=False,
+                     status=fill.status)
+        self.recorder.apply_ledger_ops([{"op": "trade", "row": r}])
+
+    def buy_confirmed(self, order_id: str, fill) -> None:
+        self.recorder.apply_ledger_ops([{"op": "confirm", "row": {
+            "action": "buy", "order_id": order_id, "price": fill.price_exact, "qty": fill.qty_exact,
+            "status": fill.status}}])
+
     def on_exit(self, symbol: str, exit_order_ids: Iterable[str], hint: Optional[str] = None,
                 entry_path: Optional[str] = None) -> dict:
         ids = [i for i in dict.fromkeys(exit_order_ids) if i]
