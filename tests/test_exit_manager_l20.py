@@ -277,3 +277,66 @@ def test_uncertain_cancel_releases_protection_ownership_quickly():
     assert t.m.active()["AAPL"] == em.UNCERTAIN and t.m.owns_recovery("AAPL")
     t.c.t += em.CANCEL_CONFIRM_S + 61
     assert not t.m.owns_recovery("AAPL")          # protection manager may re-assess
+
+
+# ---- Decision AL §6: after the 80 s ownership release the exit manager still
+# never sells blindly; no duplicate sell; never more than the position (no short).
+def _sold_qty(b):
+    return sum(float(o.get("qty") or 0) for o in b.orders if o["side"] == "sell" and o["type"] == "market")
+
+
+@pytest.mark.parametrize("override", ["unreadable", "contradictory"])
+def test_after_ownership_release_unknown_state_still_never_sells(override):
+    t = make()
+    t.b.cancel_behaviour = ["stuck", "stuck"]
+    into_fallback(t)
+    if override == "unreadable":
+        t.b.get_override = {o["id"]: "unreadable" for o in t.b.orders}
+    else:
+        t.b.get_override = {o["id"]: {"id": o["id"], "status": "canceled"} for o in t.b.orders
+                            if o["side"] == "sell"}            # GET says cancelled, shares still held
+    for _ in range(40):                                        # well past the 80 s release
+        t.c.t += 5
+        t.m.step("AAPL")
+    assert not t.m.owns_recovery("AAPL") and sells(t.b) == [] and _sold_qty(t.b) == 0
+
+
+def test_after_release_delayed_cancel_then_exactly_one_sell_no_short():
+    t = make()
+    t.b.cancel_behaviour = ["stuck", "stuck"]
+    into_fallback(t)
+    for _ in range(25):
+        t.c.t += 5
+        t.m.step("AAPL")
+    assert t.m.active()["AAPL"] == em.UNCERTAIN and not t.m.owns_recovery("AAPL")
+    for o in t.b.orders:                                       # the cancels finally land
+        if o["status"] == "pending_cancel":
+            o["status"] = "canceled"
+    t.b.held_for_orders = 0.0
+    for _ in range(4):
+        t.c.t += 2
+        t.m.step("AAPL")
+    assert len(sells(t.b)) == 1 and _sold_qty(t.b) <= 10
+
+
+def test_after_release_existing_working_sell_is_never_duplicated():
+    t = make()
+    t.b.submit_behaviour = ["unknown_exists"]                  # our sell exists, reply lost
+    into_fallback(t)
+    for _ in range(30):
+        t.c.t += 5
+        t.m.step("AAPL")
+    assert len(sells(t.b)) == 1 and _sold_qty(t.b) <= 10
+
+
+def test_after_release_partial_execution_never_oversells():
+    t = make()
+    into_fallback(t)
+    t.c.t += 1
+    t.m.step("AAPL")                                           # sell sent
+    x = next(o for o in t.b.orders if o["client_order_id"].startswith("sX-"))
+    t.b._fill(x, 99.4, qty=6.0)
+    for _ in range(30):
+        t.c.t += 5
+        t.m.step("AAPL")
+    assert len(sells(t.b)) == 1 and _sold_qty(t.b) <= 10

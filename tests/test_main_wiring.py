@@ -117,7 +117,10 @@ def test_exit_manager_wiring_follows_the_flag(cfg_env, tmp_path, pg_url, enabled
         return
     xm = strategy.exit_manager
     assert xm is not None and xm.env_tag == "s" and xm.lock is strategy.order_lock
-    assert strategy.protection.hold_off == xm.holds_protection
+    # Decision AL §6: exit-manager hold-off, plus the direct test-sell hold-off
+    assert strategy.protection.hold_off("VZ", {}, []) == xm.holds_protection("VZ", {}, [])
+    strategy._direct_sells = {"VZ": __import__("time").monotonic()}
+    assert strategy.protection.hold_off("VZ", {}, []) is True
     assert xm.lease_ok() is False                               # lease not held: D8, nothing sent
 
 

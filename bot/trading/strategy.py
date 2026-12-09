@@ -989,6 +989,7 @@ class SentimentStrategy:
             # executed (bracket legs, our own sells) - never last_fill or a
             # market price. Reason comes from the executed leg.
             ledger.broker_side_exit(symbol)
+            self.__dict__.get("_direct_sells", {}).pop(symbol, None)
             self.state.pop_open(symbol)
             if self.recorder is not None:
                 self.recorder.clear_position_peak(symbol)
@@ -2345,6 +2346,20 @@ class SentimentStrategy:
             market_regime=lot.get("market_regime"), strategy_version=lot.get("strategy_version"),
         )
 
+    DIRECT_SELL_HOLD_S = 180.0
+
+    def direct_sell_in_progress(self, symbol: str, *_args) -> bool:
+        """Decision AL §6: while the direct test sell for `symbol` is in flight
+        (bounded), the protection manager holds off and the exit manager is not
+        engaged, exactly as during an exit-manager fallback sell."""
+        started = self.__dict__.get("_direct_sells", {}).get(symbol)
+        if started is None:
+            return False
+        if time.monotonic() - started > self.DIRECT_SELL_HOLD_S:
+            self._direct_sells.pop(symbol, None)
+            return False
+        return True
+
     def _after_exit_housekeeping(self, symbol: str, reason: str) -> None:
         self.recorder.record_notification(type_="trade_executed", title=f"SELL {symbol}", message=reason)
         self.recorder.clear_position_peak(symbol)
@@ -2448,10 +2463,20 @@ class SentimentStrategy:
         # while the stop stays held. While the flag is off this path is
         # skipped and close_position runs exactly as before.
         xm = getattr(self, "exit_manager", None)
+        direct = self.__dict__.setdefault("_direct_sells", {})
         if bypass_exit_manager:
             # Staging test hook only (TestEntryRunner `direct` request, Decision AI §7):
             # exercise the bot's own close_position sell path (L24).
+            # Decision AL §6: exclusive - never alongside the exit manager.
+            if xm is not None and symbol in getattr(xm, "exits", {}):
+                logger.error("Direct test sell %s refused: the exit manager already owns this exit", symbol)
+                return False
             xm = None
+            direct[symbol] = time.monotonic()
+        elif symbol in direct and self.direct_sell_in_progress(symbol):
+            # A direct test sell is in flight: no competing exit-manager exit.
+            logger.warning("SELL %s not started: a direct test sell is already in progress", symbol)
+            return False
         if xm is not None:
             state = xm.request(symbol, reason)
             self.recorder.record_decision(

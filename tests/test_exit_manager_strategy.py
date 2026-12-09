@@ -108,3 +108,26 @@ def test_b_managed_and_auto_exit_paths_go_through_the_ledger():
     assert [c[0] for c in s.ledger.calls] == ["on_exit", "broker_side_exit"]
     assert s.ledger.calls[0][1] == ("VZ", ["R1"])
     assert not [c for c in s.recorder.calls if c[0] in ("record_trade", "record_closed_trade")]
+
+
+# ---- Decision AL §6: the direct test sell is exclusive with the exit manager ----
+def test_direct_sell_refused_while_the_exit_manager_owns_the_exit():
+    s = make(em.REPRICING)
+    s.exit_manager.exits = {"VZ": object()}
+    s.broker.close_position = lambda sym: (_ for _ in ()).throw(AssertionError("must not sell"))
+    assert s._do_sell("VZ", SENT, "TEST exit t20", entry_path="TEST", bypass_exit_manager=True) is False
+
+
+def test_exit_manager_not_engaged_while_a_direct_sell_is_in_flight_and_protection_holds_off():
+    s = make(em.REPRICING)
+    s.exit_manager.exits = {}
+    s.broker.close_position = lambda sym: None          # sell outcome pending/failed: marker set first
+    s.broker.last_order_problem = "x"
+    s.protection = None
+    s._do_sell("VZ", SENT, "TEST exit t20", entry_path="TEST", bypass_exit_manager=True)
+    assert s.direct_sell_in_progress("VZ")
+    asked = []
+    s.exit_manager.request = lambda sym, reason: asked.append(sym)
+    assert s._do_sell("VZ", SENT, "sentiment -6") is False and asked == []
+    s._direct_sells["VZ"] -= s.DIRECT_SELL_HOLD_S + 1   # bounded: expires
+    assert not s.direct_sell_in_progress("VZ")
