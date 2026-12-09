@@ -340,3 +340,131 @@ def test_after_release_partial_execution_never_oversells():
         t.c.t += 5
         t.m.step("AAPL")
     assert len(sells(t.b)) == 1 and _sold_qty(t.b) <= 10
+
+
+# ---- Decision AM §1 ----
+@pytest.mark.parametrize("st", ["done_for_day", "stopped"])
+def test_am1_not_final_statuses_never_confirm_a_cancel(st):
+    t = make()
+    into_fallback(t)
+    t.b.get_override = {o["id"]: {"id": o["id"], "status": st} for o in t.b.orders if o["side"] == "sell"}
+    t.b.held_for_orders = 0.0
+    for _ in range(8):
+        t.c.t += 5
+        t.m.step("AAPL")
+    assert sells(t.b) == [] and t.m.active()["AAPL"] == em.UNCERTAIN
+
+
+def test_am1_no_per_order_read_fails_closed():
+    class NoGet(FakeAlpaca):
+        order_snapshot = None
+    t = make(NoGet())
+    into_fallback(t)
+    for o in t.b.orders:
+        if o["status"] == "pending_cancel":
+            o["status"] = "canceled"
+    for _ in range(8):
+        t.c.t += 5
+        t.m.step("AAPL")
+    assert sells(t.b) == [] and t.m.active()["AAPL"] == em.UNCERTAIN       # history alone never enough
+
+
+class BrokenStore(em.ExitStore):
+    def __init__(self, path):
+        super().__init__(path)
+        self.broken = False
+
+    def save(self, recs):
+        if self.broken:
+            raise OSError("disk full")
+        super().save(recs)
+
+
+def test_am1_persistence_failure_blocks_submissions(tmp_path):
+    t = make()
+    t.m.store = BrokenStore(str(tmp_path / "x.json"))
+    t.b.replace_behaviour = ["reject", "reject"]
+    t.m.request("AAPL", "time exit")
+    t.m.store.broken = True
+    n0 = len(t.b.calls)
+    for _ in range(6):
+        t.c.t += 5
+        t.m.step("AAPL")
+    sent = [c for c in t.b.calls[n0:] if c[0] in ("replace", "cancel", "submit")]
+    assert sent == [] and sells(t.b) == [] and "exit_state_store" in keys(t.a)
+    t.m.store.broken = False                                                # store works again
+    for _ in range(3):
+        t.c.t += 2
+        t.m.step("AAPL")
+    assert [c for c in t.b.calls[n0:] if c[0] == "replace"]                # resumes only now
+
+
+def _restart(t, store):
+    return em.ExitManager(t.b, t.a, "s", protection=t.prot, clock=t.c, market_open=lambda: True, store=store)
+
+
+def test_am1_restart_keeps_adopted_replacement_no_reprice(tmp_path):
+    store = em.ExitStore(str(tmp_path / "x.json"))
+    t = make()
+    t.m.store = store
+    into_fallback(t)
+    tp_id = t.b.tp["id"]
+    sr = t.b._add(side="sell", type="limit", status="new", qty=10.0, role="take_profit", group="g1",
+                  limit=99.9, cid="sR-AAPL-abcdef123456-1", replaces=tp_id, oclass="bracket")
+    t.b.get_override = {tp_id: {"id": tp_id, "status": "replaced", "replaced_by": sr["id"]}}
+    t.c.t += 2
+    t.m.step("AAPL")
+    assert t.m.exits["AAPL"].no_reprice
+    m2 = _restart(t, store)
+    assert m2.exits["AAPL"].no_reprice and m2.exits["AAPL"].state == em.EXIT_WORKING
+    n = len(replaces(t.b))
+    t.c.t += em.PRICE_WAIT_S + 1
+    m2.step("AAPL")
+    assert m2.active()["AAPL"] == em.ESCALATED and len(replaces(t.b)) == n and sells(t.b) == []
+
+
+def test_am1_restart_never_extends_hold_off_or_ownership(tmp_path):
+    store = em.ExitStore(str(tmp_path / "x.json"))
+    t = make()
+    t.m.store = store
+    t.b.cancel_behaviour = ["stuck", "stuck"]
+    into_fallback(t)
+    pos, orders = {"qty": 10.0}, t.b.symbol_orders_snapshot("AAPL").data
+    assert t.m.holds_protection("AAPL", pos, orders)
+    t.c.t += em.CANCEL_CONFIRM_S + 61                     # window over
+    m2 = _restart(t, store)                               # restart AFTER the window
+    assert not m2.holds_protection("AAPL", pos, orders) and not m2.owns_recovery("AAPL")
+
+
+def test_am1_restart_keeps_uncertain_cancel_and_recancel_record(tmp_path):
+    store = em.ExitStore(str(tmp_path / "x.json"))
+    t = make()
+    t.m.store = store
+    into_fallback(t)
+    ids = [c[1] for c in t.b.calls if c[0] == "cancel"]
+    t.b.get_override = {i: {"id": i, "status": "new"} for i in ids}
+    for _ in range(3):
+        t.c.t += 3
+        t.m.step("AAPL")                                  # re-cancelled once
+    m2 = _restart(t, store)
+    assert sorted(m2.exits["AAPL"].cancel_reissued) == sorted(ids)
+    for _ in range(10):
+        t.c.t += 3
+        m2.step("AAPL")
+    cancels = [c[1] for c in t.b.calls if c[0] == "cancel"]
+    assert sorted(cancels) == sorted(ids * 2)             # still at most once each, across the restart
+    assert m2.active()["AAPL"] == em.UNCERTAIN and sells(t.b) == []
+
+
+def test_am1_restart_keeps_restore_protection_state(tmp_path):
+    store = em.ExitStore(str(tmp_path / "x.json"))
+    t = make()
+    t.m.store = store
+    t.b.submit_behaviour = ["reject"]
+    into_fallback(t)
+    t.c.t += 1
+    t.m.step("AAPL")                                      # sell rejected -> RESTORE_PROTECTION
+    assert t.m.active()["AAPL"] == em.RESTORE_PROTECTION
+    m2 = _restart(t, store)
+    e = m2.exits["AAPL"]
+    assert e.state == em.RESTORE_PROTECTION and e.failed_exits == t.m.exits["AAPL"].failed_exits

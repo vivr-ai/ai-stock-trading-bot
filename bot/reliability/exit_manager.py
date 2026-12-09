@@ -61,8 +61,14 @@ MAX_DRIFT_FROM_FIRST = 0.03   # bid >3% below the first exit quote: stop chasing
 QUOTE_DEFER_ESCALATE_S = 300.0
 RESTORE_WAIT_S = 60.0         # between extra protection-sweep requests while waiting
 CANCEL_REISSUE_AFTER_S = 5.0  # a leg GET still shows open this long after the cancel: re-send ONCE
-CANCEL_TERMINAL = {"canceled", "expired", "filled", "rejected", "done_for_day", "stopped"}
-PERSIST_STATES = ("FALLBACK_CANCEL", "SELLING", "UNCERTAIN")
+# Decision AM §1 audit: only statuses after which the order can never execute
+# again. done_for_day (GTC resumes next session) and stopped (a fill is
+# guaranteed but has not happened) are NOT final; replaced is followed to its
+# replacement separately.
+CANCEL_TERMINAL = {"canceled", "cancelled", "expired", "filled", "rejected"}
+PERSISTED_FIELDS = ("state", "reason", "requested_at", "prices", "priced_at", "last_cid", "rejects",
+                    "partial_since", "cancel_at", "sell_at", "failed_exits", "uncertain", "first_bid",
+                    "restore_at", "cancel_ids", "cancel_reissued", "no_reprice", "ref")
 
 
 @dataclass
@@ -393,6 +399,9 @@ class ExitManager:
             return
         self._note(e, REPRICING, f"replace take-profit {tp.get('id')} -> {price:.2f} as {cid}")
         e.last_cid, e.priced_at = cid, now
+        if not self._submissions_allowed(e):
+            e.priced_at = None
+            return
         try:
             self.broker.replace_order_once(tp["id"], price, cid, f"reprice {e.symbol}")
             e.prices += 1
@@ -417,6 +426,8 @@ class ExitManager:
         e.cancel_reissued = []
         e.ref = self._ref(v)
         self._note(e, FALLBACK_CANCEL, why)
+        if not self._submissions_allowed(e):
+            return               # deadline is running; cancels go once the state is saved
         for o in v["working"]:
             try:
                 self.broker.cancel_order_once(o["id"], f"fallback cancel {e.symbol}")
@@ -450,10 +461,10 @@ class ExitManager:
         # Anything working that we did NOT ask to cancel (a new leg) blocks the sell.
         others = [o for o in v["working"] if o.get("id") not in ids and o.get("status") not in PENDING]
         get = getattr(self.broker, "order_snapshot", None)
-        if get is None:   # no per-order read available: fall back to the history view only
-            if v["working"]:
-                return "waiting", f"{len(v['working'])} order(s) still working"
-            return "confirmed", ""
+        if get is None:
+            # Decision AM §1: no history-only fallback - without per-order
+            # confirmation the cancel is NOT confirmed (fail closed).
+            return "waiting", "per-order confirmation unavailable"
         waiting = []
         for oid in ids:
             snap = get(oid)
@@ -481,8 +492,12 @@ class ExitManager:
                 continue
             waiting.append(f"{oid}: {st or 'unknown status'}")
             if (st in WORKING_STATUSES and st not in PENDING and oid not in e.cancel_reissued
-                    and now - (e.cancel_at or now) >= CANCEL_REISSUE_AFTER_S):
+                    and now - (e.cancel_at or now) >= CANCEL_REISSUE_AFTER_S
+                    and getattr(self, "_persist_ok", True)):
                 e.cancel_reissued.append(oid)       # re-sent at most once, only for a confirmed-open leg
+                if not self._persist():             # the "already re-sent" record must survive a restart
+                    e.cancel_reissued.remove(oid)
+                    continue
                 try:
                     self.broker.cancel_order_once(oid, f"fallback cancel (re-sent once) {e.symbol}")
                 except Exception as exc:  # noqa: BLE001
@@ -519,8 +534,12 @@ class ExitManager:
             return
         body = {"symbol": e.symbol, "qty": f"{v['avail']:g}", "side": "sell", "type": "market",
                 "time_in_force": "day", "client_order_id": cid}
+        if not self._persist() or not self._submissions_allowed(e):
+            return               # never sell without the sell's identity saved first
         self._note(e, SELLING, f"fallback market sell {v['avail']:g} sh as {cid}")
         e.last_cid, e.sell_at = cid, now
+        if not self._persist() or not self._submissions_allowed(e):
+            return
         try:
             self.broker.submit_order_once(body, "exit", f"fallback sell {e.symbol}")
         except OrderRejected as exc:
@@ -678,22 +697,41 @@ class ExitManager:
         return order_id(self.env_tag, kind, e.symbol, ref, used + 1)
 
     # ---- restart safety: the fallback's deadline survives a restart ----------------------
-    def _persist(self) -> None:
+    def _persist(self) -> bool:
+        """Decision AM §1: every active exit's safety-critical state (deadline,
+        cancelled ids, re-cancel record, no-reprice adoption, counters, sell
+        client id, restore timing, AND the time of the last transition, so a
+        restart can never extend a hold-off or ownership window). Returns
+        False - and blocks further broker submissions - if it can't be saved."""
         if self.store is None:
-            return
+            self._persist_ok = True
+            return True
         recs = {}
         for sym, x in self.exits.items():
-            if x.state in PERSIST_STATES:
-                recs[sym] = {"state": x.state, "reason": x.reason, "requested_at": x.requested_at,
-                             "cancel_at": x.cancel_at, "cancel_ids": x.cancel_ids, "last_cid": x.last_cid,
-                             "sell_at": x.sell_at, "ref": getattr(x, "ref", None),
-                             "uncertain": x.uncertain, "failed_exits": x.failed_exits}
+            r = {k: getattr(x, k) for k in PERSISTED_FIELDS}
+            r["transition_at"] = x.history[-1]["at"] if x.history else None
+            recs[sym] = r
         try:
             self.store.save(recs)
+            self._persist_ok = True
         except Exception as exc:  # noqa: BLE001
-            logger.error("Exit state store write failed: %s", exc)
+            self._persist_ok = False
+            logger.critical("Exit state store write FAILED (%s): no exit orders are sent until it works", exc)
+            try:
+                self.alerts.raise_("exit_state_store", f"Exit state could not be saved ({exc}). Exit "
+                                   "submissions are paused; protection is unaffected.", "critical", 3600)
+            except Exception:  # noqa: BLE001
+                pass
+        return self._persist_ok
+
+    def _submissions_allowed(self, e: Exit) -> bool:
+        if getattr(self, "_persist_ok", True):
+            return True
+        self._defer(e, "exit state not saved; no order sent until the store works")
+        return False
 
     def _restore_from_store(self) -> None:
+        self._persist_ok = True
         if self.store is None:
             return
         try:
@@ -702,18 +740,19 @@ class ExitManager:
             logger.error("Exit state store unreadable (starting without it): %s", exc)
             return
         for sym, r in recs.items():
-            e = Exit(sym, r.get("reason") or "restored", r.get("requested_at") or self.clock(),
-                     state=r.get("state") or FALLBACK_CANCEL)
-            e.cancel_at, e.cancel_ids = r.get("cancel_at"), list(r.get("cancel_ids") or [])
-            e.last_cid, e.sell_at, e.uncertain = r.get("last_cid"), r.get("sell_at"), r.get("uncertain")
-            e.failed_exits = int(r.get("failed_exits") or 0)
-            e.ref = r.get("ref")
+            e = Exit(sym, r.get("reason") or "restored", r.get("requested_at") or self.clock())
+            for k in PERSISTED_FIELDS:
+                if k in r and r[k] is not None:
+                    setattr(e, k, list(r[k]) if k in ("cancel_ids", "cancel_reissued") else r[k])
             e.restored_ref = r.get("ref")
-            e.history.append({"at": self.clock(), "from": None, "to": e.state,
-                              "why": "restored after restart (deadline kept)"})
+            # the ORIGINAL transition time: hold-off and ownership windows keep
+            # counting from it; a restart never extends them
+            at = r.get("transition_at") or r.get("cancel_at") or self.clock()
+            e.history.append({"at": at, "from": None, "to": e.state,
+                              "why": "restored after restart (deadlines and windows kept)"})
             self.exits[sym] = e
-            logger.warning("Exit %s restored after restart in %s (cancel deadline from %s kept)",
-                           sym, e.state, e.cancel_at)
+            logger.warning("Exit %s restored after restart in %s (last transition %s, cancel deadline %s)",
+                           sym, e.state, at, e.cancel_at)
 
     def _note(self, e: Exit, state: str, why: str) -> None:
         old, e.state = e.state, state
