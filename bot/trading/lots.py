@@ -159,10 +159,14 @@ def allocate_exit(lots: List[Lot], existing: List[Allocation], exit_fill: OrderF
         return res                                     # accepted-but-unfilled is not a trade
     mine = [a for a in existing if a.exit_order_id == exit_fill.order_id]
     recorded = sum((a.qty for a in mine), ZERO)
-    if any(a.finalised for a in mine):
-        res.stale = True                               # immutable once finalised
-        return res
     total = exit_fill.filled_qty
+    if any(a.finalised for a in mine):
+        res.stale = True                               # immutable once finalised ...
+        res.unallocated = max(ZERO, total - recorded)  # ... but what never found a lot stays OUTSTANDING
+        if res.unallocated > 0:
+            res.problem = (f"{res.unallocated} executed by {exit_fill.order_id} has no lot - OUTSTANDING "
+                           "(finalised allocations do not clear it)")
+        return res
     if total < recorded:
         res.stale = True
         res.problem = f"stale observation {total} < recorded {recorded}"

@@ -288,8 +288,14 @@ def _allocate_in_txn(cur, o) -> dict:
     touched = set()
     for f in exits:
         res = _lots.allocate_exit(lots, existing, f)
-        if res.problem and not res.stale and res.unallocated > 0:
+        if res.unallocated > 0:
             out["outstanding"][f.order_id] = str(res.unallocated)
+            # Decision AN: durable, in this same transaction; never reduced here
+            cur.execute("INSERT INTO ledger_outstanding (exit_order_id, symbol, qty, executed_qty) "
+                        "VALUES (%s, %s, %s, %s) ON CONFLICT (exit_order_id) DO UPDATE SET "
+                        "qty = GREATEST(ledger_outstanding.qty, EXCLUDED.qty), "
+                        "executed_qty = GREATEST(ledger_outstanding.executed_qty, EXCLUDED.executed_qty), "
+                        "last_seen = now()", (f.order_id, sym, res.unallocated, f.filled_qty))
         for a in res.changes:
             if upsert_allocation(cur, a) in ("inserted", "updated"):
                 out["allocs"] += 1
@@ -354,7 +360,16 @@ def ack_applied(cur, entry) -> None:
 
 def apply_journal_entry(cur, entry) -> dict:
     """One journaled 'ledger_op' entry: business writes + applied ack in the
-    caller's single transaction. Re-running it is a no-op by key."""
+    caller's single transaction. Decision AN §2: an entry already APPLIED with
+    the identical payload is a true no-op - checked first, so its business ops
+    are never re-executed against a ledger that later fills have advanced."""
+    cur.execute("SELECT applied_at IS NOT NULL, payload = %s::jsonb FROM journal_events WHERE id = %s FOR UPDATE",
+                (_json.dumps(entry["payload"], default=str), entry["id"]))
+    row = cur.fetchone()
+    if row is not None and row[0]:
+        if row[1]:
+            return {"noop": True}
+        raise Contradiction(f"journal entry {entry['id']}: stored payload differs from the replayed one")
     done = apply_ops(cur, entry["payload"]["ops"])
     ack_applied(cur, entry)
     return done
@@ -367,6 +382,7 @@ REQUIRED_COLUMNS = {
     "lot_exit_allocations": ("entry_order_id", "exit_order_id", "symbol", "qty", "avg_price", "filled_at",
                              "leg_role", "source", "finalised", "ledger_version"),
     "journal_events": ("applied_at", "resolved_at"),
+    "ledger_outstanding": ("exit_order_id", "symbol", "qty", "executed_qty", "resolved_at", "resolution"),
 }
 # Decision AM added check 4: indexes are validated by WHAT they enforce
 # (table, exact column list, uniqueness, validity, partial predicate), never
@@ -375,6 +391,7 @@ REQUIRED_UNIQUE = (
     ("trades", ("ledger_key",), "ledger_key IS NOT NULL"),
     ("closed_trades", ("entry_order_id",), "entry_order_id IS NOT NULL"),
     ("lot_exit_allocations", ("entry_order_id", "exit_order_id"), None),
+    ("ledger_outstanding", ("exit_order_id",), None),
 )
 
 

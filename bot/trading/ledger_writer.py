@@ -78,8 +78,10 @@ class LedgerWriter:
             st = self.recorder.apply_ledger_ops(ops)
         from ..persistence import ledger_b as _lb
         if st == "refused":
-            err = (getattr(self.recorder, "last_ledger_result", None) or {}).get("error", "refused")
-            self.state.setdefault("unresolved", []).append({"ops": _lb.ops_to_json(ops), "error": err})
+            lr = getattr(self.recorder, "last_ledger_result", None) or {}
+            self.state.setdefault("unresolved", []).append({"ops": _lb.ops_to_json(ops),
+                                                            "error": lr.get("error", "refused"),
+                                                            "archive_id": lr.get("archive_id")})
             self._save()
         elif st in ("retryable", "failed") and hold:
             self.state.setdefault("held_ops", []).append(_lb.ops_to_json(ops))
@@ -87,31 +89,56 @@ class LedgerWriter:
         return st
 
     def retry_held(self) -> None:
-        held, self.state["held_ops"] = self.state.get("held_ops", []), []
-        self._save()
-        for ops in held:
-            self._apply(ops)       # re-held if still not applicable
+        """Decision AN §2: each held op list leaves the durable queue ONLY after
+        it was applied, durably journaled, or moved to the unresolved list -
+        one at a time, persisted after each, so a crash loses nothing."""
+        while self.state.get("held_ops"):
+            ops = self.state["held_ops"][0]
+            st = self._apply(ops, hold=False)
+            if st not in ("applied", "journaled", "refused"):
+                return                       # still not applicable: stays first in the queue
+            self.state["held_ops"].pop(0)
+            self._save()
 
     # ---- durable pending list ------------------------------------------------
     def _load(self) -> dict:
+        self.load_problem = None
         try:
             with open(self.store_path, encoding="utf-8") as f:
                 d = json.load(f)
         except FileNotFoundError:
             d = {}
+        except (OSError, ValueError) as exc:
+            # Decision AN §2: never silently start empty - keep the unreadable
+            # file for review and block new entries until an operator resolves it.
+            aside = f"{self.store_path}.unreadable-{int(self.clock())}"
+            try:
+                os.replace(self.store_path, aside)
+            except OSError:
+                aside = self.store_path
+            self.load_problem = f"ledger state unreadable ({exc}); preserved as {aside}"
+            logger.critical("LEDGER_B %s - new entries blocked until resolved", self.load_problem)
+            d = {"load_problem": self.load_problem}
         d.setdefault("pending", {})
         d.setdefault("held_ops", [])
         d.setdefault("unresolved", [])
         return d
 
-    def _save(self) -> None:
-        os.makedirs(os.path.dirname(self.store_path) or ".", exist_ok=True)
-        tmp = self.store_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.state, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.store_path)
+    def _save(self) -> bool:
+        try:
+            os.makedirs(os.path.dirname(self.store_path) or ".", exist_ok=True)
+            tmp = self.store_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.state, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.store_path)
+            self.save_problem = None
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.save_problem = f"ledger state could not be saved ({exc})"
+            logger.critical("LEDGER_B %s - new entries blocked", self.save_problem)
+            return False
 
     # ---- entry points ------------------------------------------------------------
     def sell_submitted(self, symbol: str, order_id: str, qty, requested_price, reason: str,
@@ -132,6 +159,11 @@ class LedgerWriter:
         """(blocked, why) for Strategy.entry_blockers. Exits, protection, the
         lease and the account guard are never affected. Fails closed if the
         status can't be read. Raised as a critical alert by the strategy."""
+        if getattr(self, "save_problem", None):
+            return True, self.save_problem
+        if self.state.get("load_problem"):
+            return True, self.state["load_problem"]
+        self._drop_resolved()
         local = len(self.state.get("unresolved", []))
         outstanding = [i for i, p in self.state["pending"].items() if p.get("outstanding")]
         if local:
@@ -149,6 +181,29 @@ class LedgerWriter:
             return True, (f"{n} financial ledger event(s) failed to apply - UNRESOLVED financial recovery, "
                           "operator review required (journal_events apply_error / ledger_op_refused)")
         return False, ""
+
+    def _drop_resolved(self) -> None:
+        """Local UNRESOLVED / OUTSTANDING records clear ONLY when the operator's
+        reviewed resolution is recorded in the DB (journal_events.resolved_at
+        or ledger_outstanding.resolved_at) - one resolution point."""
+        jids = [u.get("archive_id") for u in self.state.get("unresolved", []) if u.get("archive_id")]
+        jids += [p["archive_id"] for p in self.state["pending"].values() if p.get("archive_id")]
+        xids = [i for i, p in self.state["pending"].items() if p.get("outstanding") or p.get("unresolved")]
+        if not jids and not xids:
+            return
+        res = self.recorder.resolutions(jids, xids) if hasattr(self.recorder, "resolutions") else None
+        if not res:
+            return
+        before = (len(self.state.get("unresolved", [])), len(self.state["pending"]))
+        self.state["unresolved"] = [u for u in self.state.get("unresolved", [])
+                                    if not (u.get("archive_id") and res["journal"].get(u["archive_id"]))]
+        for i in xids:
+            p = self.state["pending"].get(i) or {}
+            if (p.get("outstanding") and res["outstanding"].get(i)) or \
+                    (p.get("unresolved") and p.get("archive_id") and res["journal"].get(p["archive_id"])):
+                self.state["pending"].pop(i, None)
+        if (len(self.state["unresolved"]), len(self.state["pending"])) != before:
+            self._save()
 
     # ---- buys (Decision AL §3: exact precision, durable like every financial write) ----
     def buy_recorded(self, row: dict, fill) -> None:
@@ -258,6 +313,7 @@ class LedgerWriter:
             p = self.state["pending"][f.order_id]
             if status == "refused":
                 p["unresolved"] = True                       # kept visible; never silently dropped
+                p["archive_id"] = (getattr(self.recorder, "last_ledger_result", None) or {}).get("archive_id")
             elif f.order_id in outstanding:
                 p["outstanding"] = outstanding[f.order_id]   # explicitly outstanding, not forced
             elif status in ("applied", "journaled") and f.complete:

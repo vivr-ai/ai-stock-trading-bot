@@ -260,3 +260,14 @@ def test_am2_partial_entry_terminal_after_allocations_finalised():
     done = L.lot_from_entry(order("E", side="buy", typ="market", status="canceled", qty="100", fq="60",
                                   px="20", at="2026-12-01T14:30:00Z"))
     assert L.closure(done, allocs).pnl == D(60)                          # closes once the entry is terminal
+
+
+# ---- Decision AN §1 (reproduced): outstanding must not be cleared by a repeat observation ----
+def test_an1_outstanding_survives_repeat_observation_of_a_finalised_exit():
+    one = lot("B", qty="1", px="10", at="2026-12-01T14:00:00Z")
+    sell2 = order("S", qty="2", fq="2", px="11", typ="market", at="2026-12-01T15:00:00Z")
+    r1 = L.allocate_exit([one], [], sell2)
+    assert r1.unallocated == D(1) and [c.qty for c in r1.changes] == [D(1)]
+    allocs = apply([], r1)
+    r2 = L.allocate_exit([one], allocs, sell2)                 # repeat / restart / replay
+    assert r2.stale and r2.unallocated == D(1) and "OUTSTANDING" in r2.problem

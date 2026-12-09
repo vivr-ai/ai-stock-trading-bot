@@ -225,6 +225,7 @@ class Recorder:
     def _archive_refused(self, payload) -> bool:
         import uuid as _uuid
 
+        rid = str(_uuid.uuid4())
         try:
             conn = self._psycopg2.connect(self.database_url, connect_timeout=5)
             try:
@@ -232,7 +233,9 @@ class Recorder:
                     with conn.cursor() as cur:
                         cur.execute("INSERT INTO journal_events (id, journaled_at, kind, payload) "
                                     "VALUES (%s, now(), 'ledger_op_refused', %s::jsonb)",
-                                    (str(_uuid.uuid4()), json.dumps(payload, default=str)))
+                                    (rid, json.dumps(payload, default=str)))
+                if isinstance(self.last_ledger_result, dict):
+                    self.last_ledger_result["archive_id"] = rid
                 return True
             finally:
                 conn.close()
@@ -275,6 +278,30 @@ class Recorder:
             logger.critical("Ledger ops could not be journaled (%s); kept pending", exc)
             return "failed"
 
+    def resolutions(self, journal_ids, exit_ids):
+        """Decision AN §3: which UNRESOLVED items an operator has resolved in the
+        DB (the single resolution point). {'journal': {id: bool}, 'outstanding':
+        {exit_id: bool}}, or None if unreadable (callers keep blocking)."""
+        if not self.enabled:
+            return None
+        try:
+            conn = self._psycopg2.connect(self.database_url, connect_timeout=5)
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT id::text, resolved_at IS NOT NULL FROM journal_events WHERE id::text = ANY(%s)",
+                                    (list(journal_ids),))
+                        j = dict(cur.fetchall())
+                        cur.execute("SELECT exit_order_id, resolved_at IS NOT NULL FROM ledger_outstanding "
+                                    "WHERE exit_order_id = ANY(%s)", (list(exit_ids),))
+                        o = dict(cur.fetchall())
+                return {"journal": j, "outstanding": o}
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Resolution lookup failed: %s", exc)
+            return None
+
     def unresolved_ledger_ops(self):
         """Decision AL §5: new-version financial events that were NOT applied
         and have no recorded resolution. None if unreadable (callers fail
@@ -286,9 +313,10 @@ class Recorder:
             try:
                 with conn:
                     with conn.cursor() as cur:
-                        cur.execute("SELECT count(*) FROM journal_events "
-                                    "WHERE kind IN ('ledger_op', 'ledger_op_refused') "
-                                    "AND applied_at IS NULL AND resolved_at IS NULL")
+                        cur.execute("SELECT (SELECT count(*) FROM journal_events "
+                                    "        WHERE kind IN ('ledger_op', 'ledger_op_refused') "
+                                    "        AND applied_at IS NULL AND resolved_at IS NULL) + "
+                                    "       (SELECT count(*) FROM ledger_outstanding WHERE resolved_at IS NULL)")
                         return int(cur.fetchone()[0])
             finally:
                 conn.close()

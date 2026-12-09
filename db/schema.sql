@@ -704,3 +704,19 @@ ALTER TABLE journal_events ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ;
 -- resolution here. While any is unresolved the bot blocks NEW entries (exits
 -- and protection continue). Historical old-format entries are not counted.
 ALTER TABLE journal_events ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+
+-- Decision AN §1/§2: executed exit quantity that could not be matched to any
+-- eligible lot. Durable and actionable: it is written in the SAME transaction
+-- as the allocation, never decreases on later observations, and stays an
+-- entry-blocking UNRESOLVED item until an operator records a reviewed
+-- resolution (resolved_at) backed by broker evidence.
+CREATE TABLE IF NOT EXISTS ledger_outstanding (
+    exit_order_id   TEXT PRIMARY KEY,
+    symbol          TEXT NOT NULL,
+    qty             NUMERIC NOT NULL CHECK (qty > 0),
+    executed_qty    NUMERIC NOT NULL,
+    first_seen      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at     TIMESTAMPTZ,
+    resolution      TEXT
+);
