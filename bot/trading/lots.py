@@ -1,0 +1,190 @@
+"""Workstream B2-B4 (Decisions AI/AK): lot identity, exit allocation and
+confirmed-only closure - pure logic, no I/O (the DB side is
+bot/persistence/ledger_b.py).
+
+Identity: a lot IS its entry order (`entry_order_id`). A position the bot
+did not open (or whose entry order is unknown) gets a deterministic id
+`adopt:<symbol>:<first buy order id>` derived from the broker's own order
+history, so a restart derives the SAME id instead of creating a second lot
+(AK §5). Its cost basis is only ever the broker's executions; if they can't
+be attributed it is marked unresolved, never invented.
+
+Allocation (AK §5, the chosen approach - "controlled cumulative updates"):
+  * one allocation per (lot, exit order) holding the CUMULATIVE quantity of
+    that exit order assigned to that lot, priced at the exit order's own
+    cumulative broker VWAP (executions within one order are not attributable
+    to individual lots, so the order's VWAP is the only honest price);
+  * a newer observation of an exit order (higher cumulative filled_qty) adds
+    only the increase, FIFO across lots with remaining capacity; a stale
+    observation (lower cumulative qty) changes nothing;
+  * an allocation is finalised when its exit order is terminal, and is then
+    immutable (corrections only via the governed C mechanism);
+  * never more than a lot's quantity, never more than the exit order's
+    executed quantity - an excess is reported as unallocated, not forced.
+Closure: a closed trade exists only when the entry order is terminal, the
+lot's confirmed allocations sum to its quantity and every one is finalised.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Dict, List, Optional, Tuple
+
+from .order_resolver import OrderFill, vwap
+
+LEDGER_VERSION = "b1"
+ZERO = Decimal(0)
+
+
+@dataclass
+class Lot:
+    entry_order_id: str
+    symbol: str
+    qty: Optional[Decimal]          # broker filled_qty of the entry (None = unresolved)
+    avg_price: Optional[Decimal]    # broker filled_avg_price (None = unresolved)
+    opened_at: Optional[str] = None
+    entry_terminal: bool = False
+    adopted: bool = False
+
+    @property
+    def resolved(self) -> bool:
+        return self.qty is not None and self.qty > 0 and self.avg_price is not None
+
+
+@dataclass
+class Allocation:
+    entry_order_id: str
+    exit_order_id: str
+    symbol: str
+    qty: Decimal
+    avg_price: Decimal
+    leg_role: str
+    filled_at: Optional[str] = None
+    finalised: bool = False
+    source: str = "resolver"
+    ledger_version: str = LEDGER_VERSION
+
+    @property
+    def key(self) -> Tuple[str, str]:
+        return (self.entry_order_id, self.exit_order_id)
+
+
+def lot_from_entry(f: OrderFill) -> Lot:
+    """A bot entry order -> its lot. Partial / cancelled-partial entries use the
+    broker's executed quantity; a working entry is not terminal (no closure)."""
+    return Lot(entry_order_id=f.order_id, symbol=f.symbol,
+               qty=f.filled_qty if f.executed else None,
+               avg_price=f.filled_avg_price if f.executed else None,
+               opened_at=f.filled_at, entry_terminal=f.terminal and f.state != "unknown")
+
+
+def adopted_lot_id(symbol: str, buy_orders: List[dict]) -> Optional[str]:
+    """Deterministic id for an adopted position: the earliest filled buy order
+    for the symbol in the broker's history. None if there is none."""
+    filled = [o for o in buy_orders if (o.get("filled_qty") not in (None, "", "0", 0))]
+    if not filled:
+        return None
+    first = min(filled, key=lambda o: (o.get("filled_at") or o.get("created_at") or "", o.get("id") or ""))
+    return f"adopt:{symbol}:{first.get('id')}"
+
+
+@dataclass
+class AllocationResult:
+    changes: List[Allocation] = field(default_factory=list)   # rows to upsert (cumulative values)
+    unallocated: Decimal = ZERO                                # executed qty no lot could take
+    stale: bool = False                                        # observation older than what is recorded
+    problem: str = ""
+
+
+def allocate_exit(lots: List[Lot], existing: List[Allocation], exit_fill: OrderFill) -> AllocationResult:
+    """Assign an exit order's executions to lots (FIFO by opened_at, then id).
+    `existing` = every recorded allocation for these lots (any exit order)."""
+    res = AllocationResult()
+    if exit_fill.state == "unknown" or not exit_fill.order_id:
+        res.problem = f"exit order unknown: {exit_fill.problem}"
+        return res
+    if not exit_fill.executed:
+        return res                                     # accepted-but-unfilled is not a trade
+    mine = [a for a in existing if a.exit_order_id == exit_fill.order_id]
+    recorded = sum((a.qty for a in mine), ZERO)
+    if any(a.finalised for a in mine):
+        res.stale = True                               # immutable once finalised
+        return res
+    total = exit_fill.filled_qty
+    if total < recorded:
+        res.stale = True
+        res.problem = f"stale observation {total} < recorded {recorded}"
+        return res
+    extra = total - recorded
+    by_lot: Dict[str, Decimal] = {}
+    for a in existing:
+        by_lot[a.entry_order_id] = by_lot.get(a.entry_order_id, ZERO) + a.qty
+    order = sorted((l for l in lots if l.symbol == exit_fill.symbol and l.resolved),
+                   key=lambda l: (l.opened_at or "", l.entry_order_id))
+    shares: Dict[str, Decimal] = {a.entry_order_id: a.qty for a in mine}
+    for lot in order:
+        if extra <= 0:
+            break
+        room = lot.qty - by_lot.get(lot.entry_order_id, ZERO)
+        if room <= 0:
+            continue
+        take = min(room, extra)
+        shares[lot.entry_order_id] = shares.get(lot.entry_order_id, ZERO) + take
+        extra -= take
+    res.unallocated = extra
+    if extra > 0:
+        res.problem = f"{extra} executed by {exit_fill.order_id} exceeds open lot quantity"
+    for eid, q in shares.items():
+        res.changes.append(Allocation(entry_order_id=eid, exit_order_id=exit_fill.order_id,
+                                      symbol=exit_fill.symbol, qty=q, avg_price=exit_fill.filled_avg_price,
+                                      leg_role=exit_fill.leg_role, filled_at=exit_fill.filled_at,
+                                      finalised=exit_fill.terminal))
+    return res
+
+
+@dataclass
+class ClosedTrade:
+    entry_order_id: str
+    symbol: str
+    qty: Decimal
+    entry_price: Decimal
+    exit_price: Decimal
+    pnl: Decimal
+    pnl_pct: Decimal
+    exit_reason: str
+    exit_order_ids: List[str]
+    entry_time: Optional[str]
+
+
+REASON = {"stop": "stop_loss", "take_profit": "take_profit", "exit_manager": "exit_manager",
+          "bot_sell": "bot_sell", "protection": "protection", "other": "other"}
+
+
+def closure(lot: Lot, allocations: List[Allocation], reason_hint: Optional[str] = None) -> Optional[ClosedTrade]:
+    """The lot's closed trade, or None while it isn't confirmed and complete."""
+    if not lot.resolved or not lot.entry_terminal:
+        return None
+    mine = [a for a in allocations if a.entry_order_id == lot.entry_order_id]
+    if not mine or not all(a.finalised for a in mine):
+        return None
+    q = sum((a.qty for a in mine), ZERO)
+    if q != lot.qty:
+        return None
+    exit_px = vwap([(a.qty, a.avg_price) for a in mine])
+    pnl = sum((a.qty * (a.avg_price - lot.avg_price) for a in mine), ZERO)
+    basis = lot.avg_price * lot.qty
+    parts: Dict[str, Decimal] = {}
+    for a in sorted(mine, key=lambda a: (a.filled_at or "", a.exit_order_id)):
+        r = REASON.get(a.leg_role, a.leg_role)
+        parts[r] = parts.get(r, ZERO) + a.qty
+    reason = "+".join(f"{r}({_fmt(v)})" for r, v in parts.items()) if len(parts) > 1 else next(iter(parts))
+    if reason_hint:
+        reason = f"{reason_hint} [{reason}]"
+    return ClosedTrade(entry_order_id=lot.entry_order_id, symbol=lot.symbol, qty=q, entry_price=lot.avg_price,
+                       exit_price=exit_px, pnl=pnl, pnl_pct=(pnl / basis * 100) if basis else ZERO,
+                       exit_reason=reason, exit_order_ids=sorted({a.exit_order_id for a in mine}),
+                       entry_time=lot.opened_at)
+
+
+def _fmt(d: Decimal) -> str:
+    return format(d.normalize(), "f")

@@ -650,3 +650,44 @@ CREATE TABLE IF NOT EXISTS trailing_state (
 -- Stage 5: where the peak came from: 'observed' (a live scan) or
 -- 'reconstructed' (completed 15-minute bars after state was lost).
 ALTER TABLE trailing_state ADD COLUMN IF NOT EXISTS peak_source TEXT NOT NULL DEFAULT 'observed';
+
+-- ---------------------------------------------------------------------
+-- Workstream B (Decisions AI/AK): new-version financial identity.
+-- Additive only; every historical row keeps NULL in the new columns and is
+-- never rewritten (history is Workstream C's, via ledger_corrections).
+--   * trades.ledger_key = '<action>:<broker order id>' for rows written by
+--     ledger_version 'b1' and later; partial UNIQUE (NULLs never conflict,
+--     so legacy code that doesn't set it is unaffected).
+--   * closed_trades.entry_order_id = the lot (entry order id, or a
+--     deterministic adopt:<symbol>:<id> for an adopted position); one closed
+--     trade per lot; exit_order_ids = the orders that actually executed.
+--   * lot_exit_allocations: how much of which exit order closed which lot.
+--     One row per (lot, exit order). While not finalised, a NEWER broker
+--     observation may raise the cumulative quantity and move the average
+--     price; a stale (lower) observation is ignored; once finalised (exit
+--     order terminal) the row is immutable.
+-- ---------------------------------------------------------------------
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS ledger_key TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_trades_ledger_key ON trades (ledger_key) WHERE ledger_key IS NOT NULL;
+ALTER TABLE closed_trades ADD COLUMN IF NOT EXISTS entry_order_id TEXT;
+ALTER TABLE closed_trades ADD COLUMN IF NOT EXISTS exit_order_ids TEXT[];
+ALTER TABLE closed_trades ADD COLUMN IF NOT EXISTS ledger_version TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_closed_trades_entry_order_id
+    ON closed_trades (entry_order_id) WHERE entry_order_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS lot_exit_allocations (
+    entry_order_id  TEXT NOT NULL,
+    exit_order_id   TEXT NOT NULL,
+    symbol          TEXT NOT NULL,
+    qty             NUMERIC NOT NULL CHECK (qty > 0),
+    avg_price       NUMERIC NOT NULL CHECK (avg_price > 0),
+    filled_at       TIMESTAMPTZ,
+    leg_role        TEXT,
+    source          TEXT NOT NULL,              -- resolver | replay
+    finalised       BOOLEAN NOT NULL DEFAULT false,
+    ledger_version  TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (entry_order_id, exit_order_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lot_exit_allocations_exit ON lot_exit_allocations (exit_order_id);

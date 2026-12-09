@@ -1,0 +1,133 @@
+"""Workstream B2-B4: lots, cumulative exit allocation, confirmed-only closure
+(worked examples E1-E4 of the amended design, plus Decision AK §11 cases)."""
+from decimal import Decimal as D
+
+from bot.trading import lots as L
+from bot.trading.order_resolver import from_order
+
+
+def order(oid, side="sell", status="filled", qty="100", fq="100", px="50", typ="limit", role=None,
+          sym="AAA", at="2026-12-01T15:00:00Z", cid=""):
+    return from_order({"id": oid, "client_order_id": cid, "symbol": sym, "side": side, "type": typ,
+                       "group_role": role, "status": status, "qty": qty, "filled_qty": fq,
+                       "filled_avg_price": px if fq not in ("0", 0) else None, "filled_at": at}, "s")
+
+
+def lot(oid="B1", qty="100", px="50.0123", at="2026-12-01T14:30:00Z", terminal=True, sym="AAA"):
+    return L.Lot(oid, sym, D(qty), D(px), at, terminal)
+
+
+def apply(existing, res):
+    keyed = {a.key: a for a in existing}
+    for c in res.changes:
+        keyed[c.key] = c
+    return list(keyed.values())
+
+
+def test_e1_partial_tp_then_stop():
+    lt, allocs = lot(), []
+    allocs = apply(allocs, L.allocate_exit([lt], allocs, order("T1", qty="100", fq="40", px="52.10",
+                                                             status="canceled", role="take_profit", at="2026-12-01T15:00:00Z")))
+    assert L.closure(lt, allocs) is None                               # 40 of 100
+    allocs = apply(allocs, L.allocate_exit([lt], allocs, order("S1", qty="60", fq="60", px="48.95",
+                                                             typ="stop", role="stop_loss", at="2026-12-01T16:00:00Z")))
+    ct = L.closure(lt, allocs)
+    assert ct.exit_price == D("50.21") and ct.pnl == D("19.770") and ct.qty == D(100)
+    assert ct.exit_reason == "take_profit(40)+stop_loss(60)" and ct.exit_order_ids == ["S1", "T1"]
+
+
+def test_e2_cancelled_partial_entry_lot_is_executed_qty():
+    f = order("B2", side="buy", typ="market", status="canceled", qty="100", fq="70", px="20")
+    lt = L.lot_from_entry(f)
+    assert lt.qty == D(70) and lt.entry_terminal
+    allocs = apply([], L.allocate_exit([lt], [], order("X", qty="70", fq="70", px="21", typ="market")))
+    assert L.closure(lt, allocs).qty == D(70)
+
+
+def test_e3_replaced_tp_without_fills_never_allocates():
+    lt = lot("B3")
+    allocs = apply([], L.allocate_exit([lt], [], order("T3", status="replaced", fq="0")))
+    assert allocs == []
+    allocs = apply(allocs, L.allocate_exit([lt], allocs, order("R1", status="canceled", fq="30", px="47.43",
+                                                             cid="sR-AAA-x-1")))
+    allocs = apply(allocs, L.allocate_exit([lt], allocs, order("X1", qty="70", fq="70", px="47.38",
+                                                             typ="market", cid="sX-AAA-x-1")))
+    ct = L.closure(lt, allocs)
+    assert ct.exit_price == D("47.395") and ct.exit_reason == "exit_manager"
+
+
+def test_e4_two_lots_one_sell_fifo_without_duplication():
+    a = lot("A", qty="20", px="90", at="2026-11-01T00:00:00Z")
+    b = lot("B", qty="10", px="95", at="2026-11-05T00:00:00Z")
+    res = L.allocate_exit([b, a], [], order("X", qty="25", fq="25", px="101", typ="market"))
+    allocs = apply([], res)
+    got = {x.entry_order_id: x.qty for x in allocs}
+    assert got == {"A": D(20), "B": D(5)} and res.unallocated == 0
+    assert L.closure(a, allocs) is not None and L.closure(b, allocs) is None
+    assert sum(x.qty for x in allocs) == D(25)                        # = broker executions
+
+
+def test_progressive_partials_30_70_100_and_avg_price_progression():
+    lt, allocs = lot(), []
+    for fq, px, st in (("30", "50.10", "partially_filled"), ("70", "50.05", "partially_filled"),
+                       ("100", "50.02", "filled")):
+        allocs = apply(allocs, L.allocate_exit([lt], allocs, order("X", fq=fq, px=px, status=st,
+                                                                   typ="market")))
+        assert [(x.qty, x.avg_price) for x in allocs] == [(D(fq), D(px))]
+    assert allocs[0].finalised and L.closure(lt, allocs).exit_price == D("50.02")
+
+
+def test_stale_cumulative_observation_never_reduces():
+    lt = lot()
+    allocs = apply([], L.allocate_exit([lt], [], order("X", fq="70", px="50.05", status="partially_filled")))
+    res = L.allocate_exit([lt], allocs, order("X", fq="30", px="50.10", status="partially_filled"))
+    assert res.stale and res.changes == []
+
+
+def test_finalised_allocation_is_immutable():
+    lt = lot()
+    allocs = apply([], L.allocate_exit([lt], [], order("X", fq="100", px="50")))
+    res = L.allocate_exit([lt], allocs, order("X", fq="100", px="51"))
+    assert res.stale and res.changes == []
+
+
+def test_excess_execution_is_reported_not_forced():
+    lt = lot(qty="10")
+    res = L.allocate_exit([lt], [], order("X", qty="12", fq="12", px="50", typ="market"))
+    assert res.unallocated == D(2) and [x.qty for x in res.changes] == [D(10)] and res.problem
+
+
+def test_working_partial_entry_prevents_closure():
+    f = order("B9", side="buy", typ="market", status="partially_filled", qty="100", fq="60", px="20")
+    lt = L.lot_from_entry(f)
+    allocs = apply([], L.allocate_exit([lt], [], order("X", qty="60", fq="60", px="21", typ="market")))
+    assert not lt.entry_terminal and L.closure(lt, allocs) is None
+
+
+def test_unfilled_or_unknown_exit_allocates_nothing():
+    lt = lot()
+    assert L.allocate_exit([lt], [], order("X", status="new", fq="0")).changes == []
+    assert L.allocate_exit([lt], [], order("X", status="weird")).changes == []
+
+
+def test_unresolved_lot_takes_nothing_and_never_closes():
+    lt = L.Lot("adopt:AAA:o1", "AAA", None, None, adopted=True)
+    res = L.allocate_exit([lt], [], order("X", fq="5", px="50", typ="market"))
+    assert res.unallocated == D(5) and res.changes == [] and L.closure(lt, []) is None
+
+
+def test_adopted_identity_is_deterministic_across_restarts():
+    hist = [{"id": "o2", "side": "buy", "filled_qty": "1", "filled_at": "2026-12-04T15:30:20Z"},
+            {"id": "o1", "side": "buy", "filled_qty": "2", "filled_at": "2026-12-01T15:30:20Z"},
+            {"id": "o0", "side": "buy", "filled_qty": "0", "created_at": "2026-11-01"}]
+    assert L.adopted_lot_id("VZ", hist) == L.adopted_lot_id("VZ", list(reversed(hist))) == "adopt:VZ:o1"
+    assert L.adopted_lot_id("VZ", []) is None
+
+
+def test_t5_vz_exact_values():
+    """E5 core: entry 1 @ 49.16, sR fills 1 @ 48.53 -> -0.63 exactly (not -0.6299999999999955)."""
+    lt = L.lot_from_entry(order("44684d13", side="buy", typ="market", qty="1", fq="1", px="49.16", sym="VZ"))
+    allocs = apply([], L.allocate_exit([lt], [], order("25e24e3d", qty="1", fq="1", px="48.53", sym="VZ",
+                                                       cid="sR-VZ-44684d130312-1")))
+    ct = L.closure(lt, allocs)
+    assert (ct.exit_price, ct.pnl) == (D("48.53"), D("-0.63")) and str(ct.pnl) == "-0.63"
