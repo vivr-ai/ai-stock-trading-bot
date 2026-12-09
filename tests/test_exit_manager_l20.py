@@ -265,3 +265,15 @@ def test_history_stale_refused_outside_staging():
 
     with pytest.raises(RuntimeError):
         FaultInjector("history_stale:2", env={"BOT_ENVIRONMENT": "production"})
+
+
+def test_uncertain_cancel_releases_protection_ownership_quickly():
+    t = make()
+    t.b.cancel_behaviour = ["stuck", "stuck"]
+    into_fallback(t)
+    for _ in range(5):
+        t.c.t += 5
+        t.m.step("AAPL")
+    assert t.m.active()["AAPL"] == em.UNCERTAIN and t.m.owns_recovery("AAPL")
+    t.c.t += em.CANCEL_CONFIRM_S + 61
+    assert not t.m.owns_recovery("AAPL")          # protection manager may re-assess

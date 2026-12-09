@@ -189,6 +189,11 @@ class ExitManager:
         # cancelled or a fallback sell works is short by design.
         cap = {FALLBACK_CANCEL: CANCEL_CONFIRM_S + 60.0, SELLING: SELL_WAIT_S + 60.0}.get(e.state,
                                                                                          self.OWN_MAX_S)
+        if e.state == UNCERTAIN and (e.uncertain or {}).get("kind") == "cancel":
+            # Workstream A review: an unconfirmed cancel may have left the
+            # position without its legs. Don't hold the protection manager
+            # off for 10 min; it re-checks live orders before placing anything.
+            cap = CANCEL_CONFIRM_S + 60.0
         return self.clock() - e.history[-1]["at"] < cap
 
     def active(self) -> Dict[str, str]:
