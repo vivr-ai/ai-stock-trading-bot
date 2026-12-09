@@ -863,15 +863,19 @@ class AlpacaBroker:
             logger.warning("last_fill lookup failed for %s: %s", symbol, exc)
             return None
 
+        from .order_resolver import norm_side
+
         for o in orders:
-            if side and str(getattr(o, "side", "")).lower() != side.lower():
+            # L23 / B1: alpaca-py's OrderSide is a (str, Enum); str() gives
+            # 'OrderSide.SELL' on Python 3.11+, so compare normalised values.
+            if side and norm_side(getattr(o, "side", "")) != norm_side(side):
                 continue
             price = getattr(o, "filled_avg_price", None)
             qty = getattr(o, "filled_qty", None)
             if price is None or qty in (None, "0"):
                 continue
             return FillInfo(
-                order_id=str(o.id), symbol=symbol, side=str(getattr(o, "side", "")),
+                order_id=str(o.id), symbol=symbol, side=norm_side(getattr(o, "side", "")),
                 qty=float(qty), filled_avg_price=float(price),
                 filled_at=str(getattr(o, "filled_at", "") or ""),
             )
