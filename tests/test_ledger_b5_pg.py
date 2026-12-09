@@ -146,3 +146,47 @@ def test_invariant_breach_is_archived_with_error_not_forced(url):
 def test_decimals_survive_the_local_journal_exactly():
     js = LB.ops_to_json(t5_ops())
     assert js[0]["row"]["price"] == "48.53" and js[1]["a"]["avg_price"] == "48.53"
+
+
+# ---- Decision AL §5: apply errors are UNRESOLVED, block new entries, alert ----
+def test_apply_error_is_unresolved_and_blocks_new_entries_until_resolved(url, tmp_path):
+    from bot.trading.ledger_writer import LedgerWriter
+
+    ops = t5_ops()
+    bad = {"id": str(uuid.uuid4()), "ts": "2026-12-04T16:30:26Z", "kind": "ledger_op",
+           "payload": {"ops": LB.ops_to_json([{"op": "alloc", "a": dict(ops[1]["a"], qty=D(2))}, ops[2]]),
+                       "critical": True}}
+    old = {"id": str(uuid.uuid4()), "ts": "2026-12-04T16:30:27Z", "kind": "db_write",
+           "payload": {"sql": "INSERT ...", "params": {}, "critical": True}}
+    r = rec(url, None)
+    r.replay_journal([old])
+    w = LedgerWriter(object(), r, "s", str(tmp_path / "l.json"))
+    assert w.entry_blocker() == (False, "")                  # historical archive-only: not counted
+    r.replay_journal([bad])
+    blocked, why = w.entry_blocker()
+    assert blocked and "UNRESOLVED financial recovery" in why  # never a false HEALTHY
+    with psycopg2.connect(url) as c, c.cursor() as cur:     # durable: the failed event and its error
+        cur.execute("SELECT payload->>'apply_error' IS NOT NULL, payload->'ops' IS NOT NULL "
+                    "FROM journal_events WHERE id = %s", (bad["id"],))
+        assert cur.fetchone() == (True, True)
+        cur.execute("UPDATE journal_events SET resolved_at = now() WHERE id = %s", (bad["id"],))
+    assert w.entry_blocker() == (False, "")                  # only an explicit, reviewed resolution clears it
+
+
+def test_refused_at_apply_time_is_archived_in_the_db_and_blocks(url, tmp_path):
+    from bot.trading.ledger_writer import LedgerWriter
+
+    ops = t5_ops()
+    r = rec(url, J())
+    assert r.apply_ledger_ops([{"op": "alloc", "a": dict(ops[1]["a"], qty=D(2))}, ops[2]]) is False
+    assert r.journal.entries == []                           # preserved in the DB, not just locally
+    w = LedgerWriter(object(), r, "s", str(tmp_path / "l.json"))
+    assert w.entry_blocker()[0] is True
+
+
+def test_status_unreadable_fails_closed(tmp_path):
+    from types import SimpleNamespace
+
+    from bot.trading.ledger_writer import LedgerWriter
+    w = LedgerWriter(object(), SimpleNamespace(unresolved_ledger_ops=lambda: None), "s", str(tmp_path / "l.json"))
+    assert w.entry_blocker() == (True, "financial recovery status unreadable")

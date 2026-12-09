@@ -282,6 +282,8 @@ def build(cfg):
             broker, strategy.recorder, "s" if cfg.deployment.is_staging else "p",
             store_path=os.path.normpath(os.path.join(rel.journal_dir or "logs", "..", "ledger_state",
                                                      "ledger.json")))
+        # Decision AL §5: unresolved financial recovery blocks new entries.
+        strategy.entry_blockers.append(strategy.ledger.entry_blocker)
     # Stage 6c: staging-only fault injection (refuses to load outside staging).
     from bot.reliability.fault_injection import from_env as _faults_from_env
 

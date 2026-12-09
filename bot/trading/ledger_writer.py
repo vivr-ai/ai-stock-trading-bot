@@ -80,6 +80,19 @@ class LedgerWriter:
         self.recorder.apply_ledger_ops([op])
         self.on_exit(symbol, [order_id], hint=reason, entry_path=entry_path)
 
+    # ---- Decision AL §5: unresolved financial recovery blocks NEW entries ----
+    def entry_blocker(self):
+        """(blocked, why) for Strategy.entry_blockers. Exits, protection, the
+        lease and the account guard are never affected. Fails closed if the
+        status can't be read. Raised as a critical alert by the strategy."""
+        n = self.recorder.unresolved_ledger_ops()
+        if n is None:
+            return True, "financial recovery status unreadable"
+        if n > 0:
+            return True, (f"{n} financial ledger event(s) failed to apply - UNRESOLVED financial recovery, "
+                          "operator review required (journal_events apply_error / ledger_op_refused)")
+        return False, ""
+
     # ---- buys (Decision AL §3: exact precision, durable like every financial write) ----
     def buy_recorded(self, row: dict, fill) -> None:
         """The buy's trades row. Confirmed -> the broker's exact Decimal fill;

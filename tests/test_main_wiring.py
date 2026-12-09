@@ -64,7 +64,8 @@ def test_v3_staging_startup_smoke(cfg_env, tmp_path, pg_url):
     cfg = load_config("nonexistent.ini")
     broker, _, _, strategy, recorder = main.build(cfg)
     assert strategy.lease is not None and broker.order_guard is not None
-    assert strategy.protection is not None and len(strategy.entry_blockers) == 2
+    assert strategy.protection is not None and len(strategy.entry_blockers) == 3
+    assert strategy.entry_blockers[-1] == strategy.ledger.entry_blocker      # Decision AL §5
     assert strategy.journal.directory.endswith("data/journal")
     assert strategy.lease.name == "trader:*******1111"
     assert strategy.lease.try_acquire()                 # real SQL on the test DB

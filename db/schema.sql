@@ -698,3 +698,9 @@ CREATE INDEX IF NOT EXISTS idx_lot_exit_allocations_exit ON lot_exit_allocations
 -- entries (kind 'ledger_op') whose writes were actually applied. Old-format
 -- entries keep NULL: archived, unapplied.
 ALTER TABLE journal_events ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ;
+-- Decision AL §5: a new-version ledger_op that could not be applied (kind
+-- 'ledger_op' with applied_at NULL and an apply_error, or 'ledger_op_refused')
+-- is UNRESOLVED financial recovery until an operator records a reviewed
+-- resolution here. While any is unresolved the bot blocks NEW entries (exits
+-- and protection continue). Historical old-format entries are not counted.
+ALTER TABLE journal_events ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;

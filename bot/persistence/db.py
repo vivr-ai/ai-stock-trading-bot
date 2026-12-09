@@ -200,6 +200,45 @@ class Recorder:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _archive_refused(self, payload) -> bool:
+        import uuid as _uuid
+
+        try:
+            conn = self._psycopg2.connect(self.database_url, connect_timeout=5)
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute("INSERT INTO journal_events (id, journaled_at, kind, payload) "
+                                    "VALUES (%s, now(), 'ledger_op_refused', %s::jsonb)",
+                                    (str(_uuid.uuid4()), json.dumps(payload, default=str)))
+                return True
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Could not archive refused ledger op in the DB (journaled locally): %s", exc)
+            return False
+
+    def unresolved_ledger_ops(self):
+        """Decision AL §5: new-version financial events that were NOT applied
+        and have no recorded resolution. None if unreadable (callers fail
+        closed). Old-format archive-only kinds are not counted."""
+        if not self.enabled:
+            return 0
+        try:
+            conn = self._psycopg2.connect(self.database_url, connect_timeout=5)
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT count(*) FROM journal_events "
+                                    "WHERE kind IN ('ledger_op', 'ledger_op_refused') "
+                                    "AND applied_at IS NULL AND resolved_at IS NULL")
+                        return int(cur.fetchone()[0])
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Unresolved ledger-op check failed: %s", exc)
+            return None
+
     def load_ledger_allocations(self, entry_order_ids):
         """Workstream B read: recorded allocations for these lots (Decimals), or
         None if the DB can't be read (the caller then defers - never guesses)."""
@@ -242,9 +281,12 @@ class Recorder:
             finally:
                 conn.close()
         except (ValueError, RuntimeError, self._psycopg2.IntegrityError, self._psycopg2.DataError) as exc:
-            logger.error("LEDGER OP REFUSED (invariant): %s", exc)
-            if self.journal is not None:
-                self.journal.append("ledger_op_refused", dict(payload, error=str(exc)))
+            # Decision AL §5: preserve durably (DB first, local journal as the
+            # fallback), mark UNRESOLVED; the ledger entry-blocker and its
+            # critical alert take it from there.
+            logger.error("LEDGER OP REFUSED (invariant) - UNRESOLVED financial recovery: %s", exc)
+            if not self._archive_refused(dict(payload, apply_error=str(exc))) and self.journal is not None:
+                self.journal.append("ledger_op_refused", dict(payload, apply_error=str(exc)))
             return False
         except Exception as exc:  # noqa: BLE001
             self._note_critical_failure(exc)
