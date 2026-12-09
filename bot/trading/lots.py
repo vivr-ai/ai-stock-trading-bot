@@ -46,6 +46,7 @@ lot's confirmed allocations sum to its quantity and every one is finalised.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
@@ -107,6 +108,38 @@ def adopted_lot_id(symbol: str, buy_orders: List[dict]) -> Optional[str]:
     return f"adopt:{symbol}:{first.get('id')}"
 
 
+def when(x) -> Optional[datetime]:
+    """Broker timestamp -> aware datetime (None if missing/unparsable).
+    Chronology comes ONLY from execution timestamps, never from order ids."""
+    if not x:
+        return None
+    if isinstance(x, datetime):
+        return x if x.tzinfo else x.replace(tzinfo=timezone.utc)
+    s = str(x).strip().replace("Z", "+00:00")
+    if "." in s:
+        head, rest = s.split(".", 1)
+        tz = ""
+        for sep in ("+", "-"):
+            if sep in rest:
+                i = rest.index(sep)
+                rest, tz = rest[:i], rest[i:]
+                break
+        s = f"{head}.{(rest + '000000')[:6]}{tz or '+00:00'}"
+    try:
+        d = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def eligible(lot: "Lot", exit_fill: OrderFill) -> bool:
+    """Decision AM §2: a sell can only close shares bought BEFORE it executed.
+    The lot's entry execution time must be known and not later than the exit
+    order's execution time; unknown timing is ineligible (stays outstanding)."""
+    lo, xo = when(lot.opened_at), when(exit_fill.filled_at)
+    return lo is not None and xo is not None and lo <= xo
+
+
 @dataclass
 class AllocationResult:
     changes: List[Allocation] = field(default_factory=list)   # rows to upsert (cumulative values)
@@ -138,8 +171,8 @@ def allocate_exit(lots: List[Lot], existing: List[Allocation], exit_fill: OrderF
     by_lot: Dict[str, Decimal] = {}
     for a in existing:
         by_lot[a.entry_order_id] = by_lot.get(a.entry_order_id, ZERO) + a.qty
-    order = sorted((l for l in lots if l.symbol == exit_fill.symbol and l.resolved),
-                   key=lambda l: (l.opened_at or "", l.entry_order_id))
+    order = sorted((l for l in lots if l.symbol == exit_fill.symbol and l.resolved and eligible(l, exit_fill)),
+                   key=lambda l: (when(l.opened_at), l.entry_order_id))
     shares: Dict[str, Decimal] = {a.entry_order_id: a.qty for a in mine}
     for lot in order:
         if extra <= 0:
@@ -152,7 +185,8 @@ def allocate_exit(lots: List[Lot], existing: List[Allocation], exit_fill: OrderF
         extra -= take
     res.unallocated = extra
     if extra > 0:
-        res.problem = f"{extra} executed by {exit_fill.order_id} exceeds open lot quantity"
+        res.problem = (f"{extra} executed by {exit_fill.order_id} has no eligible open lot "
+                       "(bought before the sell executed, with room) - OUTSTANDING, not forced")
     for eid, q in shares.items():
         res.changes.append(Allocation(entry_order_id=eid, exit_order_id=exit_fill.order_id,
                                       symbol=exit_fill.symbol, qty=q, avg_price=exit_fill.filled_avg_price,

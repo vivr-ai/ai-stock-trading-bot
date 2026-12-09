@@ -171,7 +171,7 @@ def test_al4_no_closure_while_the_average_can_still_move():
 
 
 def test_al4_finalised_order_is_immutable_even_if_a_later_read_differs():
-    a, b = lot("A", qty="60", px="10"), lot("B", qty="40", px="11", at="2026-12-02T00:00:00Z")
+    a, b = lot("A", qty="60", px="10"), lot("B", qty="40", px="11", at="2026-12-01T14:45:00Z")
     allocs = apply([], L.allocate_exit([a, b], [], order("X", qty="100", fq="100", px="10.30", typ="market")))
     res = L.allocate_exit([a, b], allocs, order("X", qty="100", fq="100", px="10.99", typ="market"))
     assert res.stale and res.changes == [] and _proceeds(allocs, "X") == D("1030.00")
@@ -191,3 +191,72 @@ def test_al4_two_exit_orders_two_lots_conservation_without_double_counting():
     # re-observing either order changes nothing (no double counting)
     for oid, fq, px in (("X1", "70", "22.10"), ("X2", "30", "19.90")):
         assert L.allocate_exit([a, b], allocs, order(oid, qty=fq, fq=fq, px=px, typ="market")).changes == []
+
+
+# ---- Decision AM §2: chronological eligibility (reproduced defect) ----
+def test_am2_sell_at_1500_is_never_allocated_to_a_buy_at_1600():
+    b = lot("B16", qty="10", px="50", at="2026-12-01T16:00:00Z")
+    res = L.allocate_exit([b], [], order("S15", qty="10", fq="10", px="51", typ="market",
+                                         at="2026-12-01T15:00:00Z"))
+    assert res.changes == [] and res.unallocated == D(10) and "OUTSTANDING" in res.problem
+
+
+def test_am2_order_ids_do_not_decide_chronology():
+    early = lot("zzz-late-id", qty="5", px="10", at="2026-12-01T14:00:00Z")
+    late = lot("aaa-early-id", qty="5", px="12", at="2026-12-01T15:00:00Z")
+    allocs = apply([], L.allocate_exit([late, early], [], order("X", qty="5", fq="5", px="13", typ="market",
+                                                                at="2026-12-01T16:00:00Z")))
+    assert [x.entry_order_id for x in allocs] == ["zzz-late-id"]        # earliest EXECUTION first
+
+
+def test_am2_repeated_round_trips_each_sell_closes_its_own_preceding_buy():
+    b1 = lot("B1", qty="10", px="50", at="2026-12-01T14:30:00Z")
+    b2 = lot("B2", qty="10", px="60", at="2026-12-03T14:30:00Z")
+    allocs = apply([], L.allocate_exit([b1, b2], [], order("S1", qty="10", fq="10", px="55", typ="market",
+                                                           at="2026-12-02T15:00:00Z")))
+    allocs = apply(allocs, L.allocate_exit([b1, b2], allocs, order("S2", qty="10", fq="10", px="58",
+                                                                   typ="market", at="2026-12-04T15:00:00Z")))
+    got = {(x.entry_order_id, x.exit_order_id) for x in allocs}
+    assert got == {("B1", "S1"), ("B2", "S2")}
+    assert L.closure(b1, allocs).pnl == D(50) and L.closure(b2, allocs).pnl == D(-20)
+
+
+def test_am2_delayed_discovery_of_an_earlier_sell_stays_outstanding_not_forced():
+    b1 = lot("B1", qty="10", px="50", at="2026-12-01T14:30:00Z")
+    b2 = lot("B2", qty="10", px="60", at="2026-12-03T14:30:00Z")
+    # the LATER sell is discovered first and (validly) takes B1 ...
+    allocs = apply([], L.allocate_exit([b1, b2], [], order("S2", qty="10", fq="10", px="58", typ="market",
+                                                           at="2026-12-04T15:00:00Z")))
+    # ... then the earlier sell (2 Dec) appears: only B1 existed then and it is full -> outstanding
+    res = L.allocate_exit([b1, b2], allocs, order("S1", qty="10", fq="10", px="55", typ="market",
+                                                  at="2026-12-02T15:00:00Z"))
+    assert res.changes == [] and res.unallocated == D(10)
+    assert sum(x.qty for x in allocs) == D(10)                          # nothing double counted
+
+
+def test_am2_out_of_order_exits_processed_chronologically_conserve_qty_and_proceeds():
+    lots_ = [lot("B1", qty="10", px="50", at="2026-12-01T14:30:00Z"),
+             lot("B2", qty="10", px="52", at="2026-12-01T15:30:00Z")]
+    exits = [order("S2", qty="10", fq="10", px="53", typ="market", at="2026-12-01T17:00:00Z"),
+             order("S1", qty="10", fq="10", px="51", typ="market", at="2026-12-01T16:00:00Z")]
+    allocs = []
+    for x in sorted(exits, key=lambda f: L.when(f.filled_at)):          # the writer sorts by execution time
+        allocs = apply(allocs, L.allocate_exit(lots_, allocs, x))
+    assert {(a.entry_order_id, a.exit_order_id) for a in allocs} == {("B1", "S1"), ("B2", "S2")}
+    assert sum(a.qty * a.avg_price for a in allocs) == D(10) * D(51) + D(10) * D(53)
+
+
+def test_am2_missing_timestamps_are_ineligible():
+    b = lot("B", qty="1", px="10", at=None)
+    assert L.allocate_exit([b], [], order("S", qty="1", fq="1", px="11", typ="market")).unallocated == D(1)
+
+
+def test_am2_partial_entry_terminal_after_allocations_finalised():
+    working = L.lot_from_entry(order("E", side="buy", typ="market", status="partially_filled", qty="100",
+                                     fq="60", px="20", at="2026-12-01T14:30:00Z"))
+    allocs = apply([], L.allocate_exit([working], [], order("X", qty="60", fq="60", px="21", typ="market",
+                                                            at="2026-12-01T15:00:00Z")))
+    assert allocs[0].finalised and L.closure(working, allocs) is None   # entry still working
+    done = L.lot_from_entry(order("E", side="buy", typ="market", status="canceled", qty="100", fq="60",
+                                  px="20", at="2026-12-01T14:30:00Z"))
+    assert L.closure(done, allocs).pnl == D(60)                          # closes once the entry is terminal
