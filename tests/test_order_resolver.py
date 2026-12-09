@@ -110,3 +110,62 @@ def test_bracket_legs_are_resolved_with_their_parent():
 def test_vwap():
     assert r.vwap([(Decimal(40), Decimal("52.10")), (Decimal(60), Decimal("48.95"))]) == Decimal("50.21")
     assert r.vwap([]) is None
+
+
+# ---- Decision AM §4: reproduced defects - malformed / NaN / Infinity ----
+@pytest.mark.parametrize("bad", [
+    {"filled_qty": "abc", "status": "filled", "filled_avg_price": "10"},     # malformed qty was read as 0
+    {"filled_qty": "NaN", "status": "filled", "filled_avg_price": "10"},     # NaN raised InvalidOperation
+    {"filled_qty": "1", "status": "filled", "filled_avg_price": "Infinity"},  # Infinity accepted as a price
+    {"filled_qty": "1", "status": "filled", "filled_avg_price": "-Infinity"},
+    {"filled_qty": "1", "status": "filled", "filled_avg_price": "nan"},
+    {"filled_qty": "1", "status": "filled", "filled_avg_price": "0"},
+    {"filled_qty": "1", "status": "filled", "filled_avg_price": "-5"},
+    {"filled_qty": None, "status": "canceled"},                              # required value missing
+    {"qty": "abc", "filled_qty": "0", "status": "canceled"},
+    {"qty": "0", "filled_qty": "0", "status": "canceled"},
+    {"filled_qty": True, "status": "filled", "filled_avg_price": "10"},
+    {"id": "", "filled_qty": "1", "status": "filled", "filled_avg_price": "10"},
+])
+def test_malformed_values_stay_unknown_never_zero(bad):
+    f = r.from_order(O(**bad))
+    assert f.state == "unknown" and not f.executed and f.problem
+
+
+def test_dec_rejects_non_finite_and_garbage_without_raising():
+    for x in ("NaN", "Infinity", "-inf", "sNaN", "abc", float("nan"), float("inf"), True):
+        assert r.dec(x) is None
+        if x is not True:
+            with pytest.raises(r.Malformed):
+                r.dec_strict(x)
+
+
+@pytest.mark.parametrize("st", ["done_for_day", "stopped", "suspended", "calculated", "pending_cancel"])
+def test_audited_statuses_are_not_terminal(st):
+    f = r.from_order(O(status=st, filled_qty="2", filled_avg_price="9"))
+    assert not f.terminal and f.state == "partial"
+
+
+def test_entry_fill_malformed_values_stay_provisional():
+    from bot.trading.fills import fill_from_order
+    for bad in ({"status": "filled", "filled_qty": "1", "filled_avg_price": "Infinity"},
+                {"status": "filled", "filled_qty": "NaN", "filled_avg_price": "10"},
+                {"status": "filled", "filled_qty": "x", "filled_avg_price": "10"}):
+        f = fill_from_order(bad, 10.0, 1)
+        assert not f.confirmed and f.price_exact is None
+
+
+def test_real_adapter_preserves_raw_broker_precision():
+    """Decision AM §4: the production AlpacaBroker path (raw REST JSON, where
+    Alpaca sends numbers as strings) - not just the fake - keeps exact values."""
+    import json
+    body = json.loads('{"id":"25e24e3d","client_order_id":"sR-VZ-44684d130312-1","symbol":"VZ",'
+                      '"side":"sell","type":"limit","status":"filled","qty":"1","filled_qty":"1",'
+                      '"filled_avg_price":"48.5300000001","filled_at":"2026-12-04T16:30:21.360Z"}')
+    b = AlpacaBroker.__new__(AlpacaBroker)
+    b._trading = SimpleNamespace(_base_url="https://paper-api.alpaca.markets", _api_version="v2",
+                                 _get_default_headers=lambda: {}, _one_request=lambda m, u, o, n: body)
+    b._retry = lambda fn, what: fn()
+    f = r.resolve_order(b, "25e24e3d", "s")
+    assert f.filled_avg_price == Decimal("48.5300000001") and f.filled_qty == Decimal(1)
+    assert f.state == "filled" and f.leg_role == "exit_manager"

@@ -23,9 +23,14 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import List, Optional
 
-TERMINAL_RAW = {"filled", "canceled", "cancelled", "expired", "rejected", "replaced", "stopped"}
+# Decision AM §1/§4 status audit (Alpaca order lifecycle):
+#   terminal: filled, canceled, expired, rejected, replaced
+#   NOT terminal: done_for_day (a GTC order can resume next session),
+#   stopped (a trade is guaranteed but has NOT occurred yet), suspended,
+#   calculated (filled for the day, not settled), pending_* (in flight).
+TERMINAL_RAW = {"filled", "canceled", "cancelled", "expired", "rejected", "replaced"}
 WORKING_RAW = {"new", "accepted", "pending_new", "accepted_for_bidding", "held", "partially_filled",
-               "pending_cancel", "pending_replace", "done_for_day", "calculated", "suspended"}
+               "pending_cancel", "pending_replace", "done_for_day", "calculated", "suspended", "stopped"}
 STOP_TYPES = {"stop", "stop_limit", "trailing_stop"}
 
 
@@ -42,17 +47,35 @@ norm_side = norm
 norm_status = norm
 
 
+class Malformed(ValueError):
+    """A broker value that is present but not a finite number."""
+
+
 def dec(x) -> Optional[Decimal]:
     """Exact Decimal from a broker value (str preferred). Floats go through
-    repr so 48.53 stays 48.53. None/'' -> None; garbage -> None."""
+    repr so 48.53 stays 48.53. None/'' -> None. Anything present but not a
+    finite number (garbage, NaN, Infinity) -> None as well; use `dec_strict`
+    where the caller must tell "missing" from "malformed"."""
+    try:
+        return dec_strict(x)
+    except Malformed:
+        return None
+
+
+def dec_strict(x) -> Optional[Decimal]:
+    """None/'' -> None (missing). Present but malformed or non-finite -> raises
+    Malformed (Decision AM §4: unknown must stay unknown, never become 0)."""
     if x is None or x == "":
         return None
-    if isinstance(x, Decimal):
-        return x
+    if isinstance(x, bool):
+        raise Malformed(f"boolean {x!r}")
     try:
-        return Decimal(repr(x)) if isinstance(x, float) else Decimal(str(x))
-    except (InvalidOperation, ValueError):
-        return None
+        d = x if isinstance(x, Decimal) else (Decimal(repr(x)) if isinstance(x, float) else Decimal(str(x).strip()))
+    except (InvalidOperation, ValueError, TypeError):
+        raise Malformed(f"not a number: {x!r}") from None
+    if not d.is_finite():
+        raise Malformed(f"non-finite: {x!r}")
+    return d
 
 
 @dataclass
@@ -76,7 +99,8 @@ class OrderFill:
 
     @property
     def executed(self) -> bool:
-        return self.filled_qty > 0 and self.filled_avg_price is not None
+        return (self.state != "unknown" and self.filled_qty > 0 and self.filled_avg_price is not None
+                and self.filled_avg_price > 0)
 
     @property
     def complete(self) -> bool:
@@ -111,20 +135,40 @@ def from_order(o: Optional[dict], env_tag: Optional[str] = None, parent_id: Opti
         return OrderFill(order_id="", state="unknown", problem="order not readable")
     oid = str(o.get("id") or "")
     raw = norm_status(o.get("status"))
-    qty = dec(o.get("qty"))
-    fq = dec(o.get("filled_qty")) or Decimal(0)
-    fap = dec(o.get("filled_avg_price"))
+    problem = ""
+    try:
+        qty = dec_strict(o.get("qty"))
+        fq = dec_strict(o.get("filled_qty"))
+        fap = dec_strict(o.get("filled_avg_price"))
+    except Malformed as exc:
+        qty = fq = fap = None
+        problem = f"malformed broker value ({exc})"
+    if not problem and fq is None:
+        problem = "filled_qty missing"
     f = OrderFill(order_id=oid, state="unknown", raw_status=raw,
                   client_order_id=o.get("client_order_id") or "", symbol=o.get("symbol") or "",
-                  side=norm_side(o.get("side")), qty=qty, filled_qty=fq, filled_avg_price=fap,
-                  filled_at=o.get("filled_at"), leg_role=leg_role(o, env_tag, parent_id),
+                  side=norm_side(o.get("side")), qty=qty, filled_qty=fq if fq is not None else Decimal(0),
+                  filled_avg_price=fap, filled_at=o.get("filled_at"), leg_role=leg_role(o, env_tag, parent_id),
                   replaced_by=o.get("replaced_by"), parent_id=parent_id or o.get("parent_id"))
+    if problem:
+        f.problem = problem
+        f.legs = [from_order(l, env_tag, parent_id=oid) for l in (o.get("legs") or [])]
+        return f
     f.legs = [from_order(l, env_tag, parent_id=oid) for l in (o.get("legs") or [])]
     # Contradictions -> unknown (no financial write may rest on them).
+    if not oid:
+        f.problem = "order id missing"
+        return f
     if fq < 0 or (qty is not None and fq > qty):
         f.problem = f"filled_qty {fq} outside 0..{qty}"
         return f
-    if fq > 0 and (fap is None or fap <= 0):
+    if qty is not None and qty <= 0:
+        f.problem = f"qty {qty} not positive"
+        return f
+    if fap is not None and fap <= 0:
+        f.problem = f"filled_avg_price {fap} not positive"
+        return f
+    if fq > 0 and fap is None:
         f.problem = f"filled_qty {fq} but no filled_avg_price"
         return f
     if raw == "filled" and fq <= 0:

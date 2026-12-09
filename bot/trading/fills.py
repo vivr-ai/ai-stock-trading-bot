@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Callable, Optional
 
-from .order_resolver import dec
+from .order_resolver import Malformed, dec_strict
 
 logger = logging.getLogger(__name__)
 
@@ -88,14 +88,20 @@ def fill_from_order(order: Optional[dict], requested_price: float, requested_qty
     if not order:
         return EntryFill(requested_price, requested_qty, requested_price, requested_qty, "unknown", False)
     status = _status(order)
-    fq = _num(order.get("filled_qty")) or 0.0
-    fap = _num(order.get("filled_avg_price"))
-    if status in FINAL_STATUSES:
-        if fq > 0 and fap:
-            return EntryFill(requested_price, requested_qty, fap, fq, status, True,
-                             price_exact=dec(order.get("filled_avg_price")),
-                             qty_exact=dec(order.get("filled_qty")))
-        if fq <= 0:
+    try:
+        # Decision AM §4: exact, finite broker numbers or nothing - a
+        # malformed / NaN / Infinity value keeps the row provisional.
+        fq_x = dec_strict(order.get("filled_qty"))
+        fap_x = dec_strict(order.get("filled_avg_price"))
+    except Malformed as exc:
+        logger.warning("Order %s has a malformed fill value (%s); kept provisional", order.get("id"), exc)
+        return EntryFill(requested_price, requested_qty, requested_price, requested_qty, status or "unknown",
+                         False)
+    if status in FINAL_STATUSES and fq_x is not None:
+        if fq_x > 0 and fap_x is not None and fap_x > 0:
+            return EntryFill(requested_price, requested_qty, float(fap_x), float(fq_x), status, True,
+                             price_exact=fap_x, qty_exact=fq_x)
+        if fq_x == 0:
             # Final with nothing filled (rejected / canceled before any fill).
             return EntryFill(requested_price, requested_qty, requested_price, 0.0, status, True,
                              price_exact=None, qty_exact=Decimal(0))
