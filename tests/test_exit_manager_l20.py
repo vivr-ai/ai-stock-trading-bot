@@ -2,6 +2,8 @@
 
 Each test is judged from the fake broker's calls, orders and fills.
 """
+import json
+
 import pytest
 
 from bot.reliability import exit_manager as em
@@ -505,3 +507,34 @@ def test_an3_unreadable_store_resumes_after_clean_broker_reconciliation(tmp_path
     t.c.t += 1
     m2.step("AAPL")
     assert not m2._needs_reconcile and replaces(t.b)       # reconciled, store rewritten, exit proceeds
+
+
+# ---- Decision AO §1: recovery requirement survives repeated restarts ----
+def test_ao1_two_restarts_before_reconciliation_stay_fail_closed(tmp_path):
+    t = make()
+    t.m.request("AAPL", "time exit")
+    t.c.t += 1
+    t.m.step("AAPL")                                      # our sR working -> reconciliation must wait
+    m2, p = _unreadable_restart(t, tmp_path)              # restart 1: unreadable -> marker written
+    assert p.exists() and em.RECOVERY_KEY in json.loads(p.read_text())
+    m2.request("AAPL", "time exit")
+    t.c.t += 5
+    m2.step("AAPL")                                       # still blocked; persisting keeps the marker
+    assert em.RECOVERY_KEY in json.loads(p.read_text())
+    m3 = _restart(t, em.ExitStore(str(p)))                # restart 2 BEFORE reconciliation
+    assert m3._needs_reconcile and not m3._persist_ok
+    n = len(t.b.calls)
+    m3.request("AAPL", "time exit")
+    for _ in range(4):
+        t.c.t += 30
+        m3.step("AAPL")
+    assert [c for c in t.b.calls[n:] if c[0] in ("replace", "cancel", "submit")] == []
+    m4 = _restart(t, em.ExitStore(str(p)))                # restart 3 - still marked
+    assert m4._needs_reconcile
+    for o in t.b.orders:                                  # our exit order ends -> clean reconciliation
+        if o["client_order_id"].startswith("sR-"):
+            o["status"] = "canceled"
+    m4.request("AAPL", "time exit")
+    t.c.t += 1
+    m4.step("AAPL")
+    assert not m4._needs_reconcile and em.RECOVERY_KEY not in json.loads(p.read_text())

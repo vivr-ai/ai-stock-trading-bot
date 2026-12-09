@@ -295,7 +295,19 @@ def _allocate_in_txn(cur, o) -> dict:
                         "VALUES (%s, %s, %s, %s) ON CONFLICT (exit_order_id) DO UPDATE SET "
                         "qty = GREATEST(ledger_outstanding.qty, EXCLUDED.qty), "
                         "executed_qty = GREATEST(ledger_outstanding.executed_qty, EXCLUDED.executed_qty), "
-                        "last_seen = now()", (f.order_id, sym, res.unallocated, f.filled_qty))
+                        "last_seen = now(), "
+                        # Decision AO §2: newer broker evidence that materially INCREASES the
+                        # unresolved quantity (or the executed quantity) reopens a reviewed
+                        # resolution; an identical observation leaves it closed.
+                        "resolved_at = CASE WHEN EXCLUDED.qty > ledger_outstanding.qty "
+                        "  OR EXCLUDED.executed_qty > ledger_outstanding.executed_qty THEN NULL "
+                        "  ELSE ledger_outstanding.resolved_at END, "
+                        "resolution = CASE WHEN ledger_outstanding.resolved_at IS NOT NULL AND "
+                        "  (EXCLUDED.qty > ledger_outstanding.qty OR EXCLUDED.executed_qty > "
+                        "   ledger_outstanding.executed_qty) THEN coalesce(ledger_outstanding.resolution, '') || "
+                        "  ' | REOPENED ' || now()::text || ': outstanding ' || ledger_outstanding.qty::text || "
+                        "  ' -> ' || EXCLUDED.qty::text ELSE ledger_outstanding.resolution END",
+                        (f.order_id, sym, res.unallocated, f.filled_qty))
         for a in res.changes:
             if upsert_allocation(cur, a) in ("inserted", "updated"):
                 out["allocs"] += 1

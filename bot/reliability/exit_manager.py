@@ -66,6 +66,7 @@ CANCEL_REISSUE_AFTER_S = 5.0  # a leg GET still shows open this long after the c
 # guaranteed but has not happened) are NOT final; replaced is followed to its
 # replacement separately.
 CANCEL_TERMINAL = {"canceled", "cancelled", "expired", "filled", "rejected"}
+RECOVERY_KEY = "__recovery_required__"
 PERSISTED_FIELDS = ("state", "reason", "requested_at", "prices", "priced_at", "last_cid", "rejects",
                     "partial_since", "cancel_at", "sell_at", "failed_exits", "uncertain", "first_bid",
                     "restore_at", "cancel_ids", "cancel_reissued", "no_reprice", "ref")
@@ -709,6 +710,9 @@ class ExitManager:
             self._persist_ok = True
             return True
         recs = {}
+        if getattr(self, "_needs_reconcile", False):
+            # never drop the recovery marker before reconciliation has passed
+            recs[RECOVERY_KEY] = getattr(self, "_recovery_marker", None) or {"since": self.clock()}
         for sym, x in self.exits.items():
             r = {k: getattr(x, k) for k in PERSISTED_FIELDS}
             r["transition_at"] = x.history[-1]["at"] if x.history else None
@@ -744,9 +748,11 @@ class ExitManager:
             except Exception:  # noqa: BLE001
                 pass
             return False
-        if not self._persist():
-            return False
         self._needs_reconcile = False
+        if not self._persist():
+            self._needs_reconcile = True          # marker stays; still blocked
+            return False
+        self._recovery_marker = None
         logger.warning("Exit state store reconciled with the broker (no exit orders of ours working); resuming")
         try:
             self.alerts.resolve("exit_state_store", "Exit state store reconciled; exit handling resumed.")
@@ -772,11 +778,21 @@ class ExitManager:
             # our exit orders is working and a fresh store can be written.
             aside = f"{self.store.path}.unreadable-{int(self.clock())}"
             try:
-                os.replace(self.store.path, aside)
+                import shutil
+                shutil.copy2(self.store.path, aside)       # preserved for review
             except OSError:
                 aside = self.store.path
             self._needs_reconcile = True
             self._persist_ok = False
+            # Decision AO §1: replace the unreadable file by an explicit
+            # RECOVERY-REQUIRED marker, so a further restart before reconciliation
+            # can never read "no file" as a clean state. If even that write fails
+            # the unreadable original stays in place (same outcome next start).
+            try:
+                self.store.save({RECOVERY_KEY: {"since": self.clock(), "preserved_as": aside,
+                                                "reason": str(exc)}})
+            except Exception as wexc:  # noqa: BLE001
+                logger.critical("Could not write the recovery marker (%s); unreadable file left in place", wexc)
             logger.critical("Exit state store unreadable (%s); preserved as %s. Exit submissions blocked "
                             "until broker reconciliation.", exc, aside)
             try:
@@ -786,6 +802,19 @@ class ExitManager:
             except Exception:  # noqa: BLE001
                 pass
             return
+        if RECOVERY_KEY in recs:
+            # A previous start found the store unreadable and reconciliation has
+            # not completed yet: stay fail-closed.
+            self._needs_reconcile, self._persist_ok = True, False
+            self._recovery_marker = recs[RECOVERY_KEY]
+            logger.critical("Exit state recovery still required (since %s); exit submissions blocked until "
+                            "broker reconciliation", recs[RECOVERY_KEY].get("since"))
+            try:
+                self.alerts.raise_("exit_state_store", "Exit state recovery still required after restart; no "
+                                   "exit orders until broker reconciliation.", "critical", 3600)
+            except Exception:  # noqa: BLE001
+                pass
+            recs = {k: v for k, v in recs.items() if k != RECOVERY_KEY}
         for sym, r in recs.items():
             e = Exit(sym, r.get("reason") or "restored", r.get("requested_at") or self.clock())
             for k in PERSISTED_FIELDS:

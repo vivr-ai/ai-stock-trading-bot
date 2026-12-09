@@ -136,3 +136,79 @@ def test_an3_refused_local_record_clears_only_with_the_db_resolution(env):
     assert aid and sql(url, "SELECT kind FROM journal_events WHERE id = %s", aid) == [("ledger_op_refused",)]
     sql(url, "UPDATE journal_events SET resolved_at = now() WHERE id = %s", aid)
     assert w.entry_blocker() == (False, "")
+
+
+# ---- Decision AO §2: a reviewed outstanding resolution reopens only on materially newer evidence ----
+def test_ao2_resolution_reopens_on_increase_not_on_identical_observation(env):
+    b, r, w, url, tmp = env
+    b.orders["S2"].update(status="partially_filled", qty="5", filled_qty="2")   # still executing
+    w.on_exit("VZ", ["S2"], hint="x")                                    # 1 outstanding
+    sql(url, "UPDATE ledger_outstanding SET resolved_at = now(), resolution = 'reviewed AO-test'")
+    w.state["pending"]["S2"] = {"symbol": "VZ", "hint": "x"}
+    w.on_exit("VZ", ["S2"], hint="x")                                    # identical observation
+    assert sql(url, "SELECT resolved_at IS NOT NULL, qty FROM ledger_outstanding") == [(True, D(1))]
+    b.orders["S2"].update(filled_qty="3")                               # newer evidence: 3 executed
+    w.state["pending"]["S2"] = {"symbol": "VZ", "hint": "x"}
+    w.on_exit("VZ", ["S2"], hint="x")
+    got = sql(url, "SELECT resolved_at IS NULL, qty, resolution FROM ledger_outstanding")
+    assert got[0][0] and got[0][1] == D(2) and "REOPENED" in got[0][2]
+    assert w.entry_blocker()[0]
+
+
+# ---- Decision AO §3: unapplied held work / failed handovers block entries across cycles and restarts ----
+def test_ao3_held_ops_block_entries_until_applied_across_restarts(env):
+    b, r, w, url, tmp = env
+    good, r.database_url = r.database_url, "postgresql://nobody@127.0.0.1:1/none"
+    r.journal = None                                                     # no durable handover possible
+    w._schema_ok = True
+    from bot.trading.fills import fill_from_order
+    w.buy_recorded(dict(symbol="VZ", order_id="H9", requested_price=10.0, reason="r", dry_run=False),
+                   fill_from_order({"id": "H9", "status": "filled", "qty": "1", "filled_qty": "1",
+                                    "filled_avg_price": "10.01"}, 10.0, 1))
+    assert w.state["held_ops"] and w.entry_blocker()[0]
+    w.sync()                                                             # next cycle, still failing
+    assert w.entry_blocker()[0]
+    w2 = LedgerWriter(b, r, "s", str(tmp / "l.json"), clock=lambda: BOUNDARY_T)   # restart
+    assert w2.state["held_ops"] and w2.entry_blocker()[0]
+    r.database_url, r.journal = good, J()
+    w2.sync()                                                            # applied now
+    assert w2.state["held_ops"] == [] and w2.entry_blocker() == (False, "")
+    assert sql(url, "SELECT price FROM trades WHERE ledger_key = 'buy:H9'") == [(D("10.01"),)]
+
+
+def test_ao3_failed_exit_handover_blocks_until_it_succeeds(env):
+    b, r, w, url, tmp = env
+    good, r.database_url = r.database_url, "postgresql://nobody@127.0.0.1:1/none"
+    r.journal = None
+    w._schema_ok = True
+    r.load_ledger_allocations = lambda ids: []
+    b.add("S3", "sell", "filled", "1", "1", "11", "2026-12-04T16:00:00Z")
+    b.orders.pop("S2")
+    assert w.on_exit("VZ", ["S3"], hint="x")["status"] == "failed"
+    assert w.state["pending"]["S3"]["handover_failed"] and w.entry_blocker()[0]
+    w2 = LedgerWriter(b, r, "s", str(tmp / "l.json"), clock=lambda: BOUNDARY_T)   # restart
+    assert w2.entry_blocker()[0]
+    r.database_url, r.journal = good, J()
+    w2.sync()
+    assert "S3" not in w2.state["pending"] and w2.entry_blocker() == (False, "")
+
+
+def test_ao1_ledger_state_marker_survives_a_second_restart(env):
+    b, r, w, url, tmp = env
+    p = tmp / "bad.json"
+    p.write_text("{not json")
+    LedgerWriter(b, r, "s", str(p), clock=lambda: BOUNDARY_T)           # restart 1
+    w2 = LedgerWriter(b, r, "s", str(p), clock=lambda: BOUNDARY_T)      # restart 2, no further writes
+    blocked, why = w2.entry_blocker()
+    assert blocked and "unreadable" in why
+
+
+
+def test_ao2_contradicting_evidence_after_a_resolution_is_a_new_unresolved_item(env):
+    b, r, w, url, tmp = env
+    w.on_exit("VZ", ["S2"], hint="x")                                    # terminal 2 executed, 1 outstanding
+    sql(url, "UPDATE ledger_outstanding SET resolved_at = now(), resolution = 'reviewed'")
+    w.state["pending"]["S2"] = {"symbol": "VZ", "hint": "x"}
+    b.orders["S2"].update(qty="3", filled_qty="3")                       # a FINAL order now reads differently
+    assert w.on_exit("VZ", ["S2"], hint="x")["status"] == "refused"      # contradiction, never absorbed
+    assert w.entry_blocker()[0] and r.unresolved_ledger_ops() >= 1

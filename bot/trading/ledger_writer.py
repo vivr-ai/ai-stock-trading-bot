@@ -113,12 +113,24 @@ class LedgerWriter:
             # file for review and block new entries until an operator resolves it.
             aside = f"{self.store_path}.unreadable-{int(self.clock())}"
             try:
-                os.replace(self.store_path, aside)
+                import shutil
+                shutil.copy2(self.store_path, aside)
             except OSError:
                 aside = self.store_path
             self.load_problem = f"ledger state unreadable ({exc}); preserved as {aside}"
             logger.critical("LEDGER_B %s - new entries blocked until resolved", self.load_problem)
             d = {"load_problem": self.load_problem}
+            # Decision AO §1 (same rule): the marker replaces the unreadable file at
+            # once, so a further restart can't mistake a missing file for clean state.
+            try:
+                tmp = self.store_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(d, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.store_path)
+            except OSError as wexc:
+                logger.critical("Could not write the ledger recovery marker (%s); unreadable file left", wexc)
         d.setdefault("pending", {})
         d.setdefault("held_ops", [])
         d.setdefault("unresolved", [])
@@ -164,6 +176,14 @@ class LedgerWriter:
         if self.state.get("load_problem"):
             return True, self.state["load_problem"]
         self._drop_resolved()
+        held = len(self.state.get("held_ops", []))
+        if held:
+            return True, (f"{held} financial write(s) not yet applied or durably journaled - held for retry; "
+                          "new entries blocked until they are")
+        failed = [i for i, p in self.state["pending"].items() if p.get("handover_failed")]
+        if failed:
+            return True, (f"financial records for exit order(s) {failed} could be neither applied nor "
+                          "journaled - new entries blocked until they are")
         local = len(self.state.get("unresolved", []))
         outstanding = [i for i, p in self.state["pending"].items() if p.get("outstanding")]
         if local:
@@ -318,6 +338,10 @@ class LedgerWriter:
                 p["outstanding"] = outstanding[f.order_id]   # explicitly outstanding, not forced
             elif status in ("applied", "journaled") and f.complete:
                 done.append(f.order_id)                      # applied, or durably handed over
+            if status in ("failed", "retryable"):
+                p["handover_failed"] = True                  # blocks entries until it succeeds
+            elif status in ("applied", "journaled"):
+                p.pop("handover_failed", None)
         for oid in done:
             self.state["pending"].pop(oid, None)
         self._save()
