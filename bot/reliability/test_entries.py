@@ -8,8 +8,15 @@ entry gate, and reconciliation.
 
 Operator-triggered, never self-scheduling:
     STAGING_TEST_ENTRIES_ENABLED=true
-    STAGING_TEST_ENTRY_REQUEST=<request id>:<SYMBOL>:<minutes to hold>[:direct]
-        e.g.  t01:VZ:20  -> one share of VZ; exit requested 20 min after the fill
+    STAGING_TEST_ENTRY_REQUEST=<request id>:<SYMBOL>:<minutes to hold>[:direct]:until=<YYYYMMDDTHHMMZ>
+        e.g.  t11:VZ:20:until=20261218T1630Z -> one share of VZ; exit requested
+              20 min after the fill; no entry may be submitted at or after 16:30 UTC
+        Decision AS: the absolute expiry `until=` is REQUIRED. A request without
+        one, with an unparseable one, already expired, or more than
+        MAX_EXPIRY_AHEAD_H hours ahead is refused, and the expiry is re-checked
+        immediately before the entry order is sent. An expired request is never
+        marked used and never submits; a delayed settings change therefore
+        cannot start a test outside its approved window.
         Workstream A/B test hook (Decision AI §7, L24): the optional 4th field
         `direct` sends the test exit through the bot's OWN sell path
         (`_do_sell` -> close_position, the legacy/production route) instead of
@@ -39,6 +46,7 @@ import json
 import logging
 import os
 import time
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
 from ..trading.alpaca_client import WORKING_STATUSES, OrderOutcomeUnknown, OrderRejected
@@ -50,6 +58,7 @@ TEST_SYMBOLS = ("VZ", "KMI", "CSX")   # liquid, under $100, outside the universe
 MAX_NOTIONAL = 100.0
 MAX_ENTRIES_PER_DEPLOYMENT = 10
 QTY = 1
+MAX_EXPIRY_AHEAD_H = 8      # Decision AS: an expiry further ahead is a typo, refuse
 
 
 class TestEntryRefused(RuntimeError):
@@ -115,20 +124,39 @@ class TestEntryRunner:
         raw = (self.env.get("STAGING_TEST_ENTRY_REQUEST") or "").strip()
         if not raw:
             return None
-        parts = raw.split(":")
-        if len(parts) not in (3, 4):
-            raise TestEntryRefused(f"bad STAGING_TEST_ENTRY_REQUEST {raw!r} (want id:SYMBOL:minutes[:direct])")
-        rid, sym, mins = parts[0].strip(), parts[1].strip().upper(), float(parts[2])
+        parts = [p.strip() for p in raw.split(":")]
+        until_parts = [p for p in parts[3:] if p.lower().startswith("until=")]
+        rest = [p for p in parts[3:] if not p.lower().startswith("until=")]
+        if len(parts) < 3 or len(until_parts) != 1 or len(rest) > 1:
+            raise TestEntryRefused(f"bad STAGING_TEST_ENTRY_REQUEST {raw!r} "
+                                   "(want id:SYMBOL:minutes[:direct]:until=YYYYMMDDTHHMMZ; expiry required)")
+        rid, sym = parts[0], parts[1].upper()
+        try:
+            mins = float(parts[2])
+        except ValueError:
+            raise TestEntryRefused(f"bad hold minutes {parts[2]!r}")   # fail closed, never raise to the cycle
         direct = False
-        if len(parts) == 4:
-            if parts[3].strip().lower() != "direct":
-                raise TestEntryRefused(f"unknown 4th field {parts[3]!r} (only 'direct' is allowed)")
+        if rest:
+            if rest[0].lower() != "direct":
+                raise TestEntryRefused(f"unknown field {rest[0]!r} (only 'direct' and 'until=' are allowed)")
             direct = True
+        try:
+            expires = datetime.strptime(until_parts[0][6:], "%Y%m%dT%H%MZ").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            raise TestEntryRefused(f"bad expiry {until_parts[0]!r} (want until=YYYYMMDDTHHMMZ, UTC)")
         if sym not in TEST_SYMBOLS:
             raise TestEntryRefused(f"{sym} is not a test symbol {TEST_SYMBOLS}")
         if not 1 <= mins <= 240:
             raise TestEntryRefused("hold minutes must be 1-240")
-        return {"id": rid, "symbol": sym, "hold_min": mins, "direct": direct}
+        return {"id": rid, "symbol": sym, "hold_min": mins, "direct": direct, "expires": expires}
+
+    def _expiry_problem(self, req) -> Optional[str]:
+        now = self.clock()
+        if now >= req["expires"]:
+            return "request expired"
+        if req["expires"] - now > MAX_EXPIRY_AHEAD_H * 3600:
+            return f"expiry more than {MAX_EXPIRY_AHEAD_H} h ahead"
+        return None
 
     # ---- the one call per cycle --------------------------------------------------
     def tick(self) -> str:
@@ -148,6 +176,10 @@ class TestEntryRunner:
             return "no request"
         if req["id"] in self.state["used"]:
             return "request already used"
+        bad = self._expiry_problem(req)
+        if bad:
+            self._event("test_refused", request=req["id"], reason=bad)
+            return "refused: " + bad
         why = self._entry_blocked(req)
         if why:
             logger.info("TEST entry %s waiting: %s", req["id"], why)
@@ -194,6 +226,10 @@ class TestEntryRunner:
         cid = f"{env_tag}TEST-{req['symbol']}-{req['id']}"
         stop = round(req["ask"] * (1 - self.strategy.cfg.risk.stop_loss_pct / 100.0), 2)
         tp = round(req["ask"] * (1 + self.strategy.cfg.risk.take_profit_pct / 100.0), 2)
+        bad = self._expiry_problem(req)      # Decision AS: last check before any order
+        if bad:
+            self._event("test_refused", request=req["id"], reason=bad)
+            return "refused: " + bad
         # Used BEFORE sending: a request is never retried by this runner.
         self.state["used"].append(req["id"])
         self.state["active"] = {**req, "cid": cid, "phase": "entering", "at": self.clock()}

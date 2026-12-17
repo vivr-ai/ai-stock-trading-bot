@@ -9,7 +9,7 @@ from tests.test_main_wiring import cfg_env  # noqa: F401 - fixture
 from bot.reliability import test_entries as te
 from bot.trading.alpaca_client import BrokerSnapshot, OrderRejected
 
-STAGING = {"BOT_ENVIRONMENT": "staging", "STAGING_TEST_ENTRY_REQUEST": "t01:VZ:20"}
+STAGING = {"BOT_ENVIRONMENT": "staging", "STAGING_TEST_ENTRY_REQUEST": "t01:VZ:20:until=19700101T0100Z"}
 
 
 class Broker:
@@ -146,7 +146,7 @@ def test_hard_cap_and_whitelist(tmp_path):
     t = make(tmp_path)
     t.r.entries_this_deployment = te.MAX_ENTRIES_PER_DEPLOYMENT
     assert "hard cap" in t.r.tick()
-    t = make(tmp_path, env=dict(STAGING, STAGING_TEST_ENTRY_REQUEST="t9:AAPL:5"))
+    t = make(tmp_path, env=dict(STAGING, STAGING_TEST_ENTRY_REQUEST="t9:AAPL:5:until=19700101T0100Z"))
     assert t.r.tick() == "refused" and t.b.buys == []
 
 
@@ -172,7 +172,7 @@ def test_production_deployment_ignores_the_flag(cfg_env, tmp_path):
 
 # Workstream A/B test hook (Decision AI §7): the bot's own sell path, one use.
 def test_direct_request_uses_the_bots_own_sell_path_once(tmp_path):
-    t = make(tmp_path, env={"BOT_ENVIRONMENT": "staging", "STAGING_TEST_ENTRY_REQUEST": "t20:VZ:1:direct"})
+    t = make(tmp_path, env={"BOT_ENVIRONMENT": "staging", "STAGING_TEST_ENTRY_REQUEST": "t20:VZ:1:direct:until=19700101T0100Z"})
     assert t.r.tick() == "entered"
     t.b.positions["VZ"] = {"qty": 1.0}
     t.p.tracks["VZ"] = SimpleNamespace(state="PROTECTED")
@@ -199,3 +199,54 @@ def test_direct_request_rejects_anything_else(tmp_path, req):
 def test_direct_hook_refused_outside_staging(tmp_path):
     with pytest.raises(te.TestEntryRefused, match="staging"):
         make(tmp_path, env={"BOT_ENVIRONMENT": "production", "STAGING_TEST_ENTRY_REQUEST": "t22:VZ:1:direct"})
+
+
+# Decision AS: absolute expiry, enforced before any entry order is sent.
+@pytest.mark.parametrize("req", ["t30:VZ:20", "t30:VZ:20:until=junk", "t30:VZ:20:until=19700101T0100Z:until=19700101T0100Z",
+                                 "t30:VZ:abc:until=19700101T0100Z", "t30:VZ"])
+def test_request_without_a_valid_single_expiry_is_refused(tmp_path, req):
+    t = make(tmp_path, env={"BOT_ENVIRONMENT": "staging", "STAGING_TEST_ENTRY_REQUEST": req})
+    assert t.r.tick() == "refused" and t.b.buys == []
+
+
+def test_expired_request_never_submits_and_is_not_marked_used(tmp_path):
+    t = make(tmp_path, env={"BOT_ENVIRONMENT": "staging",
+                            "STAGING_TEST_ENTRY_REQUEST": "t31:VZ:20:until=19700101T0100Z"})
+    t.c.t = 3600.0                                    # exactly at expiry: refused
+    for _ in range(3):
+        assert t.r.tick() == "refused: request expired"
+    assert t.b.buys == [] and "t31" not in t.r.state["used"]
+    assert [pl["reason"] for k, pl in t.journal if k == "test_refused"] == ["request expired"] * 3
+
+
+def test_expiry_too_far_ahead_is_refused(tmp_path):
+    t = make(tmp_path, env={"BOT_ENVIRONMENT": "staging",
+                            "STAGING_TEST_ENTRY_REQUEST": "t32:VZ:20:until=19700101T1200Z"})
+    assert t.r.tick().startswith("refused: expiry more than") and t.b.buys == []
+
+
+def test_expiry_rechecked_immediately_before_the_order(tmp_path):
+    t = make(tmp_path, env={"BOT_ENVIRONMENT": "staging",
+                            "STAGING_TEST_ENTRY_REQUEST": "t33:VZ:20:until=19700101T0100Z"})
+    t.c.t = 3590.0
+    real_quote = t.b.latest_quote
+
+    def slow_quote(sym):                              # the checks take long enough to cross the expiry
+        t.c.t = 3600.0
+        return real_quote(sym)
+    t.b.latest_quote = slow_quote
+    assert t.r.tick() == "refused: request expired"
+    assert t.b.buys == [] and "t33" not in t.r.state["used"] and t.r.state["active"] is None
+
+
+def test_expiry_never_interrupts_an_active_test(tmp_path):
+    t = make(tmp_path, env={"BOT_ENVIRONMENT": "staging",
+                            "STAGING_TEST_ENTRY_REQUEST": "t34:VZ:1:until=19700101T0100Z"})
+    assert t.r.tick() == "entered"
+    t.b.positions["VZ"] = {"qty": 1.0}
+    t.p.tracks["VZ"] = SimpleNamespace(state="PROTECTED")
+    t.r.tick()
+    t.c.t = 7200.0                                    # past expiry: the exit still proceeds
+    assert t.r.tick() == "exit requested"
+    t.b.positions.clear()
+    assert t.r.tick() == "closed"
