@@ -1,0 +1,29 @@
+# Test-only CI for the staging-orchestrator branch (and the L21 coverage tests).
+# No secrets, no network beyond package install, no deploy steps.
+name: tests
+on:
+  push:
+    branches: [staging-orchestrator]
+  pull_request:
+    branches: [staging-orchestrator]
+permissions:
+  contents: read
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -U pip
+      - run: python -m pip install -r requirements.txt pytest
+      - name: L21 coverage (release blocker)
+        run: python -m pytest tests/test_l21_coverage.py -q
+      - name: Orchestrator
+        run: python -m pytest tests/orchestrator -q
+      - name: Full suite
+        run: python -m pytest -q
+      - name: Validate example manifest
+        run: python -m orchestrator validate --manifest orchestrator/manifests/example_batch.json

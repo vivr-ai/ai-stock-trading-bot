@@ -1,0 +1,451 @@
+"""Batch executor. Deterministic; every external effect goes through injected
+adapters so the whole lifecycle is testable with fakes.
+
+Per scenario (strictly sequential, never concurrent):
+  1 fresh preflight  2 previous scenario cleaned  3 ONE activation
+  4 broker-first monitoring  5 broker verification  6 cleanup (one call)
+  7 DB/journal verification  8 outcome recorded
+Only PASS (+ independently confirmed cleanup) lets the next scenario start.
+FAIL / INCONCLUSIVE / NOT_RUN / any CRITICAL stops the batch.
+
+Hard rules: no broker writes exist; never redeploy/restart the bot except
+through the single cleanup variable write, and never while an exit is
+unresolved (position open, or an exit order working); never retry an
+ambiguous write; an intent without a result after a restart is AMBIGUOUS.
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable, Dict, List, Optional
+
+from . import nyse
+from .alpaca_ro import AccountGuardError, AlpacaReadError
+from .db_ro import SCHEMA_OBJECTS, DbReadError, copied_count
+from .manifest import Manifest, ScenarioRun
+from .notify import ACTION_REQUIRED, CRITICAL, Message
+from .railway_api import CLEARED, AmbiguousWrite, RailwayError, activation_values, is_cleared
+from .runstate import RunState
+from .specs import CLOSED_BY_MIN, ENTRY_BY_MIN, EXIT_START_MIN, SPECS
+from .verify import (FAIL, INCONCLUSIVE, PASS, BrokerData, broker_results, journal_results, ledger_results,
+                     outcome, ts)
+
+logger = logging.getLogger(__name__)
+WORKING = {"new", "accepted", "held", "partially_filled", "pending_new", "accepted_for_bidding",
+           "pending_replace", "pending_cancel", "calculated"}
+POLL_FAST_S, POLL_SLOW_S = 5, 30
+LIVE_GAP_LIMIT_S = 120.0
+STARTUP_TIMEOUT_S = 600
+LEASE_FRESH_S = 120
+
+
+@dataclass
+class Deps:
+    alpaca: object            # AlpacaReadOnly
+    db: object                # StagingDbReader
+    railway: object           # RailwayStaging
+    notifier: object          # Notifier
+    state: RunState
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+    sleep: Callable[[float], None] = lambda s: None
+    evidence_sink: Callable[[dict], None] = lambda ev: None
+    production_ok: Callable[[], Optional[bool]] = lambda: None   # checked by the Claude reporter; hook only
+
+
+class StopBatch(Exception):
+    def __init__(self, severity: str, scenario: str, what: str, safe: bool, broker: str):
+        super().__init__(what)
+        self.severity, self.scenario, self.what, self.safe, self.broker = severity, scenario, what, safe, broker
+
+
+class Engine:
+    def __init__(self, manifest: Manifest, deps: Deps, symbol: str = "VZ"):
+        self.m, self.x, self.symbol = manifest, deps, symbol
+
+    # ---- entry point -------------------------------------------------------------
+    def run_today(self) -> str:
+        """Called by the cron run. Returns a short status string."""
+        st, now = self.x.state, self.x.now()
+        if st.batch_stopped:
+            return f"batch stopped earlier: {st.batch_stopped}"
+        if now >= self.m.batch_expiry_utc:
+            st.append("batch_stopped", reason="batch expired")
+            return "batch expired"
+        today = now.astimezone(nyse.ET).date()
+        if not nyse.eligible(today):
+            return "not an eligible NYSE session"
+        sessions_used = {s.session_date for s in st.scenarios.values() if s.session_date}
+        if str(today) not in sessions_used and len(sessions_used) >= self.m.max_sessions:
+            st.append("batch_stopped", reason="max_sessions reached")
+            return "max sessions reached"
+        self.x.notifier.hc_start()
+        ran_today = 0
+        for run in self.m.scenarios:
+            out = st.outcome_of(run.scenario_id)
+            if out == PASS:
+                continue
+            if out is not None:
+                st.append("batch_stopped", reason=f"{run.scenario_id} {out}")
+                return f"stopped: {run.scenario_id} {out}"
+            if st.ambiguous_activation(run.scenario_id):
+                self._stop(StopBatch(CRITICAL, run.scenario_id,
+                                     "activation outcome unknown after an orchestrator restart (intent without "
+                                     "result); not retried", False, self._broker_line()))
+                return "stopped: ambiguous activation"
+            if ran_today >= self.m.max_scenarios_per_session:
+                return "session quota used"
+            slot = self._next_slot(today, ran_today)
+            if slot is None:
+                return "no activation slot left today"
+            try:
+                result = self._run_scenario(run, today, slot)
+            except StopBatch as sb:
+                self._stop(sb)
+                return f"stopped: {sb.scenario} {sb.what}"
+            ran_today += 1
+            if result != PASS:
+                return f"stopped: {run.scenario_id} {result}"
+        self.x.notifier.hc_ping("batch idle/complete")
+        return "batch complete" if all(st.outcome_of(r.scenario_id) == PASS for r in self.m.scenarios) else "idle"
+
+    def _next_slot(self, today: date, ran_today: int) -> Optional[datetime]:
+        now = self.x.now()
+        for hhmm in self.m.activation_slots_et[ran_today:]:
+            s = nyse.slot_dt(today, hhmm)
+            closed_by = s + timedelta(minutes=CLOSED_BY_MIN + 15)
+            if now <= s + timedelta(minutes=5) and closed_by.time() <= nyse.LAST_CYCLE:
+                return s
+        return None
+
+    # ---- one scenario ------------------------------------------------------------
+    def _run_scenario(self, run: ScenarioRun, today: date, slot: datetime) -> str:
+        spec, st, sid = SPECS[run.scenario_id], self.x.state, run.scenario_id
+        if not spec.runnable_unattended:
+            st.append("preflight_blocked", scenario_id=sid, reason=spec.blocker)
+            raise StopBatch(ACTION_REQUIRED, sid, f"not runnable unattended: {spec.blocker}", True,
+                            self._broker_line())
+        self._wait_until(slot - timedelta(minutes=10))
+        pre = self.preflight(run)
+        if pre["failures"]:
+            st.append("preflight_blocked", scenario_id=sid, failures=pre["failures"])
+            raise StopBatch(ACTION_REQUIRED, sid, f"preflight blocked: {pre['failures']}", True,
+                            self._broker_line())
+        st.append("preflight_ok", scenario_id=sid, session_date=str(today), checks=pre["checks"])
+        self._wait_until(slot)
+        expiry = slot + timedelta(minutes=30)
+        request = f"{run.request}:until={nyse.until_utc_str(expiry)}"
+        before = pre["checks"]
+        self._activate(sid, request, run.faults, before)
+        t_act = self.x.now()
+        facts_extra = {}
+        if spec.scenario_id == "T5":
+            facts_extra["outage_window"] = self._outage_window(run.faults, t_act)
+        self._monitor(run, spec, t_act, expiry)
+        self._cleanup(sid, before)
+        return self._verify_and_record(run, spec, t_act, facts_extra)
+
+    # ---- preflight ---------------------------------------------------------------
+    def preflight(self, run: ScenarioRun) -> dict:
+        f, c = [], {}
+        try:
+            c["account"] = self.x.alpaca.verify_account()
+        except (AccountGuardError, AlpacaReadError) as exc:
+            return {"failures": [f"account: {exc}"], "checks": c}
+        try:
+            dep = self.x.railway.latest_deployment()
+            c["deployment"] = {"id": dep and dep.get("id"), "status": dep and dep.get("status"),
+                               "commit": ((dep or {}).get("meta") or {}).get("commitHash", "")[:7]}
+            if not dep or dep.get("status") != "SUCCESS":
+                f.append("bot deployment not SUCCESS")
+            if c["deployment"]["commit"] and not self.m.candidate_commit.startswith(c["deployment"]["commit"]):
+                f.append(f"bot commit {c['deployment']['commit']} != approved {self.m.candidate_commit}")
+            v = self.x.railway.test_variables()
+            c["controls_cleared"] = is_cleared(v)
+            if not c["controls_cleared"]:
+                f.append("test controls/faults not cleared")
+        except RailwayError as exc:
+            f.append(f"railway: {exc}")
+        try:
+            s = self.x.db.state()
+            c["db"] = {k: (str(v) if isinstance(v, datetime) else v) for k, v in s.items()}
+            if s["paused"] is not True:
+                f.append("bot not paused")
+            age = (s["db_now"] - s["lease_renewed_at"]).total_seconds() if s.get("lease_renewed_at") else 1e9
+            if age > LEASE_FRESH_S:
+                f.append(f"lease not renewing ({age:.0f}s)")
+            dep_id = (c.get("deployment") or {}).get("id") or ""
+            if dep_id and not str(s.get("lease_holder") or "").startswith(dep_id[:8]):
+                f.append("lease holder is not the current bot deployment")
+            if s["outstanding_unresolved"] != 0:
+                f.append("unresolved ledger records")
+            if self.x.db.schema_objects() != SCHEMA_OBJECTS:
+                f.append("schema objects missing")
+            if self.x.db.request_events(run.request_id) != 0:
+                f.append(f"request id {run.request_id} already has journal events")
+        except (DbReadError, KeyError, TypeError) as exc:
+            f.append(f"db: {exc}")
+        try:
+            pos, opn = self.x.alpaca.positions(), self.x.alpaca.open_orders()
+            c["broker"] = {"positions": len(pos), "open_orders": len(opn)}
+            if pos or opn:
+                f.append("broker not flat / open orders present")
+        except AlpacaReadError as exc:
+            f.append(f"broker: {exc}")
+        for other in self.m.scenarios:
+            s2 = self.x.state.scenarios.get(other.scenario_id)
+            if other.scenario_id != run.scenario_id and s2 and s2.stage not in ("DONE", "PENDING"):
+                f.append(f"another scenario ({other.scenario_id}) is not finished")
+        return {"failures": f, "checks": c}
+
+    # ---- activation (exactly once) ------------------------------------------------
+    def _activate(self, sid: str, request: str, faults: str, before: dict) -> None:
+        st = self.x.state
+        if not st.may_activate(sid):
+            raise StopBatch(CRITICAL, sid, "activation already attempted for this scenario; refusing a second",
+                            False, self._broker_line())
+        values = activation_values(request, faults)
+        st.append("activation_intent", scenario_id=sid, request=request, faults=faults)
+        try:
+            self.x.railway.upsert_test_variables(values)
+            result = "applied"
+        except AmbiguousWrite:
+            result = self._read_back(values)
+        except RailwayError as exc:
+            result = "not_applied"
+            logger.warning("activation refused: %s", exc)
+        st.append("activation_result", scenario_id=sid, result=result)
+        if result == "not_applied":
+            raise StopBatch(ACTION_REQUIRED, sid, "activation was not applied; nothing is running", True,
+                            self._broker_line())
+        if result == "ambiguous":
+            raise StopBatch(CRITICAL, sid, "activation outcome ambiguous after read-back; NOT retried; "
+                                           "backstops own the controls", False, self._broker_line())
+        self._await_new_deployment(sid, before)
+
+    def _read_back(self, values: Dict[str, str]) -> str:
+        try:
+            v = self.x.railway.test_variables()
+        except RailwayError:
+            return "ambiguous"
+        if all(v.get(k, "") == values[k] for k in values):
+            return "applied"
+        if is_cleared(v):
+            return "not_applied"
+        return "ambiguous"
+
+    def _await_new_deployment(self, sid: str, before: dict) -> None:
+        old = (before.get("deployment") or {}).get("id")
+        old_epoch = (before.get("db") or {}).get("lease_epoch")
+        deadline = self.x.now() + timedelta(seconds=STARTUP_TIMEOUT_S)
+        while self.x.now() < deadline:
+            self.x.sleep(POLL_SLOW_S)
+            try:
+                dep = self.x.railway.latest_deployment()
+                s = self.x.db.state()
+            except (RailwayError, DbReadError):
+                continue
+            if dep and dep.get("id") != old and dep.get("status") == "SUCCESS" and \
+                    old_epoch is not None and s.get("lease_epoch", 0) > old_epoch and \
+                    str(s.get("lease_holder") or "").startswith(dep["id"][:8]):
+                self.x.state.append("startup_verified", scenario_id=sid, deployment=dep["id"],
+                                    lease_epoch=s.get("lease_epoch"))
+                return
+        self.x.state.append("startup_unverified", scenario_id=sid)
+        # Not proven running. Broker monitoring still decides whether an entry happened.
+
+    # ---- broker-first monitoring --------------------------------------------------
+    def _live(self, since: datetime):
+        a = self.x.alpaca
+        orders = a.orders(self.symbol, since.isoformat(), (self.x.now() + timedelta(minutes=1)).isoformat())
+        pos = a.position(self.symbol)
+        return orders, pos
+
+    def _monitor(self, run: ScenarioRun, spec, t_act: datetime, expiry: datetime) -> None:
+        sid = run.scenario_id
+        entry_cid = f"sTEST-{self.symbol}-{run.request_id}"
+        entry_deadline = expiry + timedelta(minutes=5)
+        flat_deadline = t_act + timedelta(minutes=EXIT_START_MIN + spec.exit_resolve_min)
+        unprotected_since: Optional[datetime] = None
+        entered = False
+        while True:
+            now = self.x.now()
+            fast = t_act + timedelta(minutes=EXIT_START_MIN - 2) <= now <= flat_deadline
+            self.x.sleep(POLL_FAST_S if fast else POLL_SLOW_S)
+            now = self.x.now()
+            try:
+                orders, pos = self._live(t_act - timedelta(minutes=5))
+            except AlpacaReadError as exc:
+                if now > flat_deadline + timedelta(minutes=10):
+                    raise StopBatch(CRITICAL, sid, f"broker unreadable past the exit deadline: {exc}", False,
+                                    "unknown (broker unreadable)")
+                continue
+            qty = float((pos or {}).get("qty") or 0)
+            named = [o.get("client_order_id") or "" for o in orders]
+            if any(c.startswith(spec.forbidden_prefixes) for c in named):
+                raise StopBatch(CRITICAL, sid, f"unexpected broker order {[c for c in named if c.startswith(spec.forbidden_prefixes)]}",
+                                False, self._broker_line(pos, orders))
+            filled_sells = [o for o in orders if o.get("side") == "sell" and o.get("status") == "filled"]
+            working_sells_mkt = [o for o in orders if o.get("side") == "sell" and o.get("type") == "market"
+                                 and o.get("status") in WORKING]
+            if len(filled_sells) > 1 or len(working_sells_mkt) > 1 or qty < 0:
+                raise StopBatch(CRITICAL, sid, "possible duplicate sell / short position", False,
+                                self._broker_line(pos, orders))
+            if not entered:
+                entered = any(o.get("client_order_id") == entry_cid for o in orders)
+                if not entered and now > entry_deadline:
+                    self.x.state.append("not_entered", scenario_id=sid)
+                    self._cleanup(sid, {})
+                    self.x.state.append("outcome", scenario_id=sid, outcome="NOT_RUN")
+                    raise StopBatch(ACTION_REQUIRED, sid, "test did not enter before its expiry (NOT RUN); "
+                                                          "controls cleared", True, self._broker_line(pos, orders))
+                continue
+            stop_working = any(o.get("side") == "sell" and o.get("type") in ("stop", "stop_limit")
+                               and o.get("status") in WORKING for o in orders)
+            if qty > 0 and not stop_working:
+                unprotected_since = unprotected_since or now
+                if (now - unprotected_since).total_seconds() > LIVE_GAP_LIMIT_S:
+                    raise StopBatch(CRITICAL, sid, "position unprotected for more than 120 s", False,
+                                    self._broker_line(pos, orders))
+            else:
+                unprotected_since = None
+            open_ours = [o for o in orders if o.get("status") in WORKING]
+            if entered and qty == 0 and not open_ours and filled_sells:
+                self.x.state.append("broker_flat", scenario_id=sid, at=now.isoformat())
+                # Wait past the bot's next cycle so test_closed is recorded before cleanup.
+                self._wait_until(nyse.next_cycle_after(now) + timedelta(seconds=60))
+                return
+            if now > flat_deadline:
+                raise StopBatch(CRITICAL, sid, "exit not resolved by its deadline (stalled)", False,
+                                self._broker_line(pos, orders))
+
+    # ---- cleanup (idempotent, one write) -------------------------------------------
+    def _cleanup(self, sid: str, before: dict) -> None:
+        st = self.x.state
+        try:
+            if is_cleared(self.x.railway.test_variables()):
+                st.append("cleanup_verified", scenario_id=sid, note="already clear")
+                return
+        except RailwayError:
+            pass
+        # Never while an exit could be unresolved:
+        try:
+            pos, opn = self.x.alpaca.positions(), self.x.alpaca.open_orders()
+        except AlpacaReadError as exc:
+            raise StopBatch(CRITICAL, sid, f"cannot confirm flat before cleanup: {exc}", False, "unknown")
+        if pos or opn:
+            raise StopBatch(CRITICAL, sid, "not flat at cleanup time; controls left as they are", False,
+                            self._broker_line())
+        before_state = None
+        try:
+            before_state = self.x.db.state()
+        except DbReadError:
+            pass
+        st.append("cleanup_intent", scenario_id=sid)
+        try:
+            self.x.railway.upsert_test_variables(dict(CLEARED))
+        except AmbiguousWrite:
+            if self._read_back(dict(CLEARED)) != "applied":
+                raise StopBatch(CRITICAL, sid, "cleanup outcome ambiguous (controls may still be set)", True,
+                                self._broker_line())
+        except RailwayError as exc:
+            raise StopBatch(CRITICAL, sid, f"cleanup refused: {exc}", True, self._broker_line())
+        self._await_new_deployment(sid, {"deployment": before.get("deployment") if before else None,
+                                         "db": {"lease_epoch": (before_state or {}).get("lease_epoch")}})
+        try:
+            v = self.x.railway.test_variables()
+            s = self.x.db.state()
+            pos, opn = self.x.alpaca.positions(), self.x.alpaca.open_orders()
+        except (RailwayError, DbReadError, AlpacaReadError) as exc:
+            raise StopBatch(CRITICAL, sid, f"cleanup unverifiable: {exc}", True, "unknown")
+        ok = is_cleared(v) and s.get("paused") is True and not pos and not opn
+        if not ok:
+            raise StopBatch(CRITICAL, sid, "cleanup verification failed", True, self._broker_line())
+        st.append("cleanup_verified", scenario_id=sid, lease_epoch=s.get("lease_epoch"))
+
+    # ---- verification + outcome ----------------------------------------------------
+    def _verify_and_record(self, run: ScenarioRun, spec, t_act: datetime, facts_extra: dict) -> str:
+        sid, since = run.scenario_id, t_act - timedelta(minutes=5)
+        until = self.x.now() + timedelta(minutes=1)
+        results, evidence = [], {"scenario": sid, "request": run.request, "faults": run.faults,
+                                 "activated_at": t_act.isoformat(), "limitations": list(spec.limitations)}
+        try:
+            a = self.x.alpaca
+            bd = BrokerData(account_masked=a.verify_account()["account"],
+                            orders=a.orders(self.symbol, since.isoformat(), until.isoformat()),
+                            fills=a.fills(t_act.astimezone(nyse.ET).date().isoformat()),
+                            position=a.position(self.symbol), open_orders=a.open_orders(),
+                            symbol=self.symbol, request_id=run.request_id)
+            br, facts = broker_results(spec, bd)
+            facts.update(facts_extra)
+            if spec.scenario_id == "T5":
+                from .verify import _t5_broker
+                br = [r for r in br if not r.cid.startswith("T5-")] + _t5_broker(bd.orders, bd, facts)
+            results += br
+            evidence["broker"] = {"orders": bd.orders, "fills": [f for f in bd.fills if f.get("symbol") == self.symbol],
+                                  "gap_s": facts.get("gap_s"), "gaps": facts.get("gaps")}
+        except (AlpacaReadError, AccountGuardError) as exc:
+            facts = {}
+            evidence["broker_error"] = str(exc)
+        try:
+            rows = self.x.db.journal(since, until)
+            lease = self.x.db.lease_events(since, until)
+            copied = copied_count(lease)
+            mine = [r for r in rows if r["journaled_at"] >= t_act - timedelta(minutes=1)]
+            report = None if copied is None else {
+                "pending_not_replayed": max(0, len(mine) - copied),
+                "db_duplicate_ids": len(rows) - len({r["id"] for r in rows})}
+            window = [e for e in lease if ts(e.get("ts")) and ts(e.get("ts")) >= t_act]
+            results += journal_results(spec, rows, run.request_id, report, lease_events=window)
+            results += ledger_results(spec, self.x.db.ledger(since), facts, self.x.db.fingerprint_ok())
+            evidence["journal"] = {"rows": len(rows), "copied": copied}
+        except DbReadError as exc:
+            evidence["db_error"] = str(exc)
+        clean = self.x.state.scenarios[sid].stage == "CLEANED"
+        from .verify import Result
+        results.append(Result("C-CLEANUP", PASS if clean else INCONCLUSIVE, "", "BROKER"))
+        verdict, final = outcome(spec, run.criteria, run.accepted_invariant_criteria, results)
+        evidence["criteria"] = {cid: {"status": r.status, "evidence": r.evidence, "detail": r.detail}
+                                for cid, r in final.items()}
+        evidence["outcome"] = verdict
+        self.x.evidence_sink(evidence)
+        self.x.state.append("outcome", scenario_id=sid, outcome=verdict)
+        if verdict != PASS:
+            failing = [cid for cid, r in final.items() if r.status != PASS]
+            sev = CRITICAL if any(cid in ("C-GAP", "C-ONESELL", "C-FLAT") and final[cid].status == FAIL
+                                  for cid in final) else ACTION_REQUIRED
+            self._stop(StopBatch(sev, sid, f"{verdict}: {failing}", True, self._broker_line()))
+        return verdict
+
+    # ---- helpers ---------------------------------------------------------------
+    def _outage_window(self, faults: str, t_act: datetime):
+        a, b = faults.split(":", 1)[1].split("-")
+        start = t_act + timedelta(minutes=1, seconds=0)     # bot start-up ~1 min after the write
+        return (start + timedelta(minutes=int(a)), start + timedelta(minutes=int(b)))
+
+    def _wait_until(self, t: datetime) -> None:
+        while self.x.now() < t:
+            self.x.sleep(min(60.0, max(1.0, (t - self.x.now()).total_seconds())))
+
+    def _broker_line(self, pos=None, orders=None) -> str:
+        try:
+            if pos is None and orders is None:
+                p, o = self.x.alpaca.positions(), self.x.alpaca.open_orders()
+                return f"{len(p)} position(s), {len(o)} open order(s)"
+            q = (pos or {}).get("qty") or 0
+            w = [x for x in (orders or []) if x.get("status") in WORKING]
+            return f"{self.symbol} qty {q}, {len(w)} working order(s)"
+        except Exception:  # noqa: BLE001
+            return "unknown (broker unreadable)"
+
+    def _stop(self, sb: StopBatch) -> None:
+        self.x.state.append("batch_stopped", reason=f"{sb.scenario}: {sb.what}", severity=sb.severity)
+        self.x.notifier.report(Message(severity=sb.severity, batch_id=self.m.batch_id, scenario_id=sb.scenario,
+                                       what=sb.what, safely_stopped=sb.safe, broker_state=sb.broker,
+                                       action_required=("Check the position in Alpaca now; follow "
+                                                        "claude/t1-operator-recovery-instructions-2026-11-27.md"
+                                                        if sb.severity == CRITICAL else
+                                                        "Review the evidence; the batch is stopped and safe"),
+                                       evidence_ref=f"run-state log + evidence for {self.m.batch_id}/{sb.scenario}"))
+        if sb.severity == CRITICAL:
+            self.x.notifier.hc_fail(f"{sb.scenario}: {sb.what}")

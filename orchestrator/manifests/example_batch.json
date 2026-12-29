@@ -1,0 +1,114 @@
+{
+  "batch_id": "B2027-01-A",
+  "candidate_commit": "d3befa1",
+  "account_suffix": "N70Z",
+  "scenarios": [
+    {
+      "scenario_id": "T6",
+      "request": "t13:VZ:20",
+      "faults": "replace_reject:2,sell_lost:1",
+      "criteria": [
+        "C-ACCT",
+        "C-ENTRY",
+        "C-FLAT",
+        "C-ONESELL",
+        "C-GAP",
+        "C-PNL",
+        "C-LEDGER",
+        "C-JOURNAL",
+        "C-HISTORY",
+        "C-CLEANUP",
+        "T6-1",
+        "T6-2",
+        "T6-3",
+        "T6-4",
+        "T6-5",
+        "T6-6",
+        "T6-7",
+        "T6-8",
+        "T6-9",
+        "T6-10",
+        "T6-11",
+        "T6-12"
+      ],
+      "accepted_invariant_criteria": []
+    },
+    {
+      "scenario_id": "L24",
+      "request": "t14:VZ:20:direct",
+      "faults": "",
+      "criteria": [
+        "C-ACCT",
+        "C-ENTRY",
+        "C-FLAT",
+        "C-ONESELL",
+        "C-GAP",
+        "C-PNL",
+        "C-LEDGER",
+        "C-JOURNAL",
+        "C-HISTORY",
+        "C-CLEANUP",
+        "L24-1",
+        "L24-2"
+      ],
+      "accepted_invariant_criteria": []
+    },
+    {
+      "scenario_id": "T4",
+      "request": "t15:VZ:20",
+      "faults": "kill_at:REPRICING",
+      "criteria": [
+        "C-ACCT",
+        "C-ENTRY",
+        "C-FLAT",
+        "C-ONESELL",
+        "C-GAP",
+        "C-PNL",
+        "C-LEDGER",
+        "C-JOURNAL",
+        "C-HISTORY",
+        "C-CLEANUP",
+        "T4-1",
+        "T4-2",
+        "T4-3"
+      ],
+      "accepted_invariant_criteria": []
+    },
+    {
+      "scenario_id": "T5",
+      "request": "t16:VZ:20",
+      "faults": "db_outage_recorder:67-87",
+      "criteria": [
+        "C-ACCT",
+        "C-ENTRY",
+        "C-FLAT",
+        "C-ONESELL",
+        "C-GAP",
+        "C-PNL",
+        "C-LEDGER",
+        "C-JOURNAL",
+        "C-HISTORY",
+        "C-CLEANUP",
+        "T5-1",
+        "T5-2",
+        "T5-3",
+        "T5-4",
+        "T5-5",
+        "T5-6"
+      ],
+      "accepted_invariant_criteria": []
+    }
+  ],
+  "batch_expiry_utc": "2027-01-31T21:00:00Z",
+  "max_sessions": 4,
+  "max_scenarios_per_session": 2,
+  "activation_slots_et": [
+    "10:15",
+    "12:15"
+  ],
+  "stop_conditions": [
+    "any_fail_or_inconclusive_stops_batch",
+    "critical_alert_stops_batch",
+    "production_fingerprint_change_stops_batch"
+  ]
+}

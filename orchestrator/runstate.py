@@ -1,0 +1,131 @@
+"""Durable run state: an append-only, fsync'd JSONL event log on the
+orchestrator's OWN volume (not the bot's, not Postgres).
+
+Why not Postgres: T5 injects a database outage. Its fault is in-process in the
+bot (a psycopg2 proxy inside the bot only), so the real database stays up for
+other services - but the orchestrator's correctness must not depend on that.
+The volume log is the single source of truth; a DB mirror, if ever added, is
+best-effort and never read back for decisions.
+
+Safety rules enforced here:
+  * every action is recorded BEFORE it is attempted ("intent"), then its
+    result; on restart an intent without a result is treated as AMBIGUOUS,
+    never as "not done";
+  * activation of a scenario is allowed at most once per (batch, scenario),
+    ever - even across restarts and even if the first attempt was ambiguous;
+  * the log is never rewritten, only appended.
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
+
+
+class RunStateError(RuntimeError):
+    pass
+
+
+@dataclass
+class ScenarioState:
+    scenario_id: str
+    stage: str = "PENDING"          # PENDING, PREFLIGHT_OK, ACTIVATION_INTENT, ACTIVE, CLEANUP_INTENT,
+                                    # CLEANED, DONE, BLOCKED
+    outcome: Optional[str] = None   # PASS / FAIL / INCONCLUSIVE / NOT_RUN
+    activation_attempted: bool = False
+    activation_result: Optional[str] = None   # applied / not_applied / ambiguous
+    cleanup_attempted: int = 0
+    activated_at: Optional[str] = None
+    session_date: Optional[str] = None
+
+
+class RunState:
+    def __init__(self, path: str, batch_id: str, manifest_sha256: str, clock=None):
+        self.path = path
+        self.batch_id = batch_id
+        self.manifest_sha256 = manifest_sha256
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        self.events: List[dict] = []
+        self.scenarios: Dict[str, ScenarioState] = {}
+        self.batch_stopped: Optional[str] = None
+        self._load()
+
+    # ---- persistence -------------------------------------------------------------------
+    def _load(self) -> None:
+        if not os.path.exists(self.path):
+            return
+        with open(self.path, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+        last = max((i for i, l in enumerate(lines) if l.strip()), default=-1)
+        for n, line in enumerate(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError as exc:
+                # A torn final line (crash mid-write) is tolerated only at the very end.
+                if n != last:
+                    raise RunStateError(f"corrupt run-state log at line {n + 1}") from exc
+                break
+            if ev.get("batch_id") != self.batch_id or ev.get("manifest") != self.manifest_sha256:
+                raise RunStateError("run-state log belongs to a different batch/manifest; refusing")
+            self._apply(ev)
+            self.events.append(ev)
+
+    def append(self, kind: str, **data) -> dict:
+        ev = {"t": self._clock().isoformat(), "batch_id": self.batch_id, "manifest": self.manifest_sha256,
+              "kind": kind, **data}
+        line = json.dumps(ev, sort_keys=True, default=str)
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        self._apply(ev)
+        self.events.append(ev)
+        return ev
+
+    # ---- state machine -------------------------------------------------------------
+    def _sc(self, sid: str) -> ScenarioState:
+        return self.scenarios.setdefault(sid, ScenarioState(sid))
+
+    def _apply(self, ev: dict) -> None:
+        k, sid = ev["kind"], ev.get("scenario_id")
+        if k == "batch_stopped":
+            self.batch_stopped = ev.get("reason")
+            return
+        if sid is None:
+            return
+        s = self._sc(sid)
+        if k == "preflight_ok":
+            s.stage, s.session_date = "PREFLIGHT_OK", ev.get("session_date")
+        elif k == "preflight_blocked":
+            s.stage = "BLOCKED"
+        elif k == "activation_intent":
+            s.stage, s.activation_attempted = "ACTIVATION_INTENT", True
+        elif k == "activation_result":
+            s.activation_result = ev.get("result")
+            s.stage = "ACTIVE" if ev.get("result") == "applied" else "BLOCKED"
+            s.activated_at = ev.get("t")
+        elif k == "cleanup_intent":
+            s.stage, s.cleanup_attempted = "CLEANUP_INTENT", s.cleanup_attempted + 1
+        elif k == "cleanup_verified":
+            s.stage = "CLEANED"
+        elif k == "outcome":
+            s.stage, s.outcome = "DONE", ev.get("outcome")
+
+    # ---- queries used by the engine -------------------------------------------------
+    def may_activate(self, sid: str) -> bool:
+        s = self.scenarios.get(sid)
+        return self.batch_stopped is None and (s is None or not s.activation_attempted)
+
+    def ambiguous_activation(self, sid: str) -> bool:
+        s = self.scenarios.get(sid)
+        return bool(s and s.activation_attempted and s.activation_result is None)
+
+    def outcome_of(self, sid: str) -> Optional[str]:
+        s = self.scenarios.get(sid)
+        return s.outcome if s else None

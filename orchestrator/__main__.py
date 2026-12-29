@@ -1,0 +1,82 @@
+"""CLI.  python -m orchestrator <command>
+
+  validate  --manifest FILE [--approved-sha256 HEX]   validate + print the hash (no network)
+  run       --manifest FILE --approved-sha256 HEX      one cron run (Phase 3+ only; refuses
+                                                       unless ORCH_LIVE=1 is set)
+
+Phase 2: nothing here is deployed; 'run' is wired for Phase 3 and refuses to
+start without ORCH_LIVE=1 (and without every required variable).
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+
+from . import manifest as mf
+
+REQUIRED = ("RAILWAY_TOKEN", "ORCH_STAGING_PROJECT_ID", "ORCH_STAGING_ENV_ID", "ORCH_BOT_SERVICE_ID",
+            "ALPACA_API_KEY", "ALPACA_SECRET_KEY", "DATABASE_URL_READONLY", "ORCH_STATE_DIR")
+STAGING_PROJECT_ID = "19062fd5-a8e4-474f-9df7-f5828b6db59b"     # hard guard; production is 465228b8-...
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="orchestrator")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    v = sub.add_parser("validate")
+    v.add_argument("--manifest", required=True)
+    v.add_argument("--approved-sha256")
+    r = sub.add_parser("run")
+    r.add_argument("--manifest", required=True)
+    r.add_argument("--approved-sha256", required=True)
+    a = p.parse_args(argv)
+    text = open(a.manifest, encoding="utf-8").read()
+    if a.cmd == "validate":
+        m = mf.load(text, a.approved_sha256)
+        print(f"OK batch={m.batch_id} sha256={m.sha256} scenarios={mf.scenario_list(m)}")
+        return 0
+    return _run(text, a.approved_sha256)
+
+
+def _run(text: str, sha: str) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s | %(message)s")
+    if os.environ.get("ORCH_LIVE") != "1":
+        print("REFUSED: ORCH_LIVE=1 is not set (Phase 2 build: not authorised to run)")
+        return 2
+    missing = [k for k in REQUIRED if not os.environ.get(k)]
+    if missing:
+        print(f"REFUSED: missing variables {missing}")
+        return 2
+    if os.environ["ORCH_STAGING_PROJECT_ID"] != STAGING_PROJECT_ID:
+        print("REFUSED: not the staging project")
+        return 2
+    from .alpaca_ro import AlpacaReadOnly
+    from .db_ro import StagingDbReader
+    from .engine import Deps, Engine
+    from .evidence import file_sink
+    from .notify import Notifier
+    from .railway_api import RailwayStaging, Target
+    from .runstate import RunState
+
+    m = mf.load(text, sha)
+    state_dir = os.environ["ORCH_STATE_DIR"]
+    deps = Deps(
+        alpaca=AlpacaReadOnly(os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"], m.account_suffix),
+        db=StagingDbReader(os.environ["DATABASE_URL_READONLY"]),
+        railway=RailwayStaging(os.environ["RAILWAY_TOKEN"],
+                               Target(os.environ["ORCH_STAGING_PROJECT_ID"], os.environ["ORCH_STAGING_ENV_ID"],
+                                      os.environ["ORCH_BOT_SERVICE_ID"]), STAGING_PROJECT_ID),
+        notifier=Notifier(os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", ""),
+                          os.environ.get("HEALTHCHECK_ORCH_URL", ""),
+                          enabled=os.environ.get("ORCH_NOTIFY") == "1"),
+        state=RunState(os.path.join(state_dir, f"{m.batch_id}.jsonl"), m.batch_id, m.sha256),
+        sleep=__import__("time").sleep,
+        evidence_sink=file_sink(os.path.join(state_dir, "evidence"), m.batch_id),
+    )
+    print(Engine(m, deps).run_today())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
