@@ -12,13 +12,14 @@ Each criterion has an evidence class:
                criterion only counts as PASS if the manifest lists it under
                accepted_invariant_criteria (a reviewer decision); otherwise
                it is INCONCLUSIVE, and so is the scenario.
-  LOG        - only observable in the bot's Railway logs on d3befa1. The
-               orchestrator has no log access (a project token cannot run log
-               queries). These are confirmed after the run by the Claude
-               reporter task (read-only, via the operator's own Railway
-               connector); until then the criterion - and the scenario - is
-               INCONCLUSIVE, so a batch never continues past an unconfirmed
-               LOG criterion.
+  LOG        - only observable in the bot's Railway logs on d3befa1. Per the
+               Railway docs a staging project token CAN read deployment logs
+               (it cannot run RailQL observability queries), but no
+               deterministic log collector is implemented or validated yet.
+               A Claude-written summary is never evidence. Until a validated
+               collector supplies raw lines with deterministic checks, the
+               criterion - and the scenario - is INCONCLUSIVE, so a batch
+               never continues past an unconfirmed LOG criterion.
 """
 from __future__ import annotations
 
@@ -153,8 +154,11 @@ SPECS: Dict[str, Spec] = {
             Criterion("T5-6", "DB gate DOWN and blocking during the outage, then RECONCILING, then HEALTHY; "
                               "critical and recovery alerts; pause effective throughout", LOG),
         ),
-        limitations=("T5-6 is log-only evidence on d3befa1 and is confirmed by the Claude reporter; until then "
-                     "T5 is INCONCLUSIVE. T5 is therefore last in the batch.",),
+        limitations=("T5-6 is log-only evidence on d3befa1; no validated deterministic log collector exists yet, "
+                     "so T5-6 is INCONCLUSIVE and T5 is deferred from the initial batch.",
+                     "On d3befa1 a successful recovery logs DB gate DOWN then HEALTHY with no successful-path "
+                     "RECONCILING line (RECONCILING is logged only on a failed reconciliation). The T5-6 wording "
+                     "is unchanged pending a reviewer decision."),
     ),
 }
 

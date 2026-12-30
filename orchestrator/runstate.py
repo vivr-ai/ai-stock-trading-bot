@@ -39,6 +39,9 @@ class ScenarioState:
     cleanup_attempted: int = 0
     activated_at: Optional[str] = None
     session_date: Optional[str] = None
+    cleanup_verified_at: Optional[str] = None
+    outcome_at: Optional[str] = None
+    deferred_sessions: tuple = ()            # session dates on which this scenario was deferred
 
 
 class RunState:
@@ -113,9 +116,13 @@ class RunState:
         elif k == "cleanup_intent":
             s.stage, s.cleanup_attempted = "CLEANUP_INTENT", s.cleanup_attempted + 1
         elif k == "cleanup_verified":
-            s.stage = "CLEANED"
+            s.stage, s.cleanup_verified_at = "CLEANED", ev.get("t")
         elif k == "outcome":
-            s.stage, s.outcome = "DONE", ev.get("outcome")
+            s.stage, s.outcome, s.outcome_at = "DONE", ev.get("outcome"), ev.get("t")
+        elif k == "deferred":
+            # Not started (no activation): back to PENDING for a later session.
+            s.stage = "PENDING"
+            s.deferred_sessions = tuple(s.deferred_sessions) + (ev.get("session_date"),)
 
     # ---- queries used by the engine -------------------------------------------------
     def may_activate(self, sid: str) -> bool:
@@ -125,6 +132,10 @@ class RunState:
     def ambiguous_activation(self, sid: str) -> bool:
         s = self.scenarios.get(sid)
         return bool(s and s.activation_attempted and s.activation_result is None)
+
+    def deferred_on(self, sid: str, session_date: str) -> bool:
+        s = self.scenarios.get(sid)
+        return bool(s and session_date in s.deferred_sessions)
 
     def outcome_of(self, sid: str) -> Optional[str]:
         s = self.scenarios.get(sid)

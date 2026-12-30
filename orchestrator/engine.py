@@ -38,6 +38,9 @@ POLL_FAST_S, POLL_SLOW_S = 5, 30
 LIVE_GAP_LIMIT_S = 120.0
 STARTUP_TIMEOUT_S = 600
 LEASE_FRESH_S = 120
+PREFLIGHT_LEAD = timedelta(minutes=10)            # preflight starts at slot - 10 (13:05 for 13:15)
+PREFLIGHT_START_GRACE = timedelta(seconds=60)
+ACTIVATION_GRACE = timedelta(seconds=60)          # no activation later than slot + 60 s
 
 
 @dataclass
@@ -80,10 +83,11 @@ class Engine:
             st.append("batch_stopped", reason="max_sessions reached")
             return "max sessions reached"
         self.x.notifier.hc_start()
-        ran_today = 0
+        prev: Optional[ScenarioRun] = None
         for run in self.m.scenarios:
             out = st.outcome_of(run.scenario_id)
             if out == PASS:
+                prev = run
                 continue
             if out is not None:
                 st.append("batch_stopped", reason=f"{run.scenario_id} {out}")
@@ -93,39 +97,76 @@ class Engine:
                                      "activation outcome unknown after an orchestrator restart (intent without "
                                      "result); not retried", False, self._broker_line()))
                 return "stopped: ambiguous activation"
-            if ran_today >= self.m.max_scenarios_per_session:
+            if st.deferred_on(run.scenario_id, str(today)):
+                return f"{run.scenario_id} deferred to the next eligible session"
+            # Restart-safe: count today's activations from durable state, not a loop variable.
+            k = self._activations_on(today)
+            if k >= self.m.max_scenarios_per_session:
                 return "session quota used"
-            slot = self._next_slot(today, ran_today)
-            if slot is None:
-                return "no activation slot left today"
+            slot = nyse.slot_dt(today, self.m.activation_slots_et[k])
+            try:
+                gate = self._start_gate(run, prev, slot)
+            except StopBatch as sb:
+                self._stop(sb)
+                return f"stopped: {sb.scenario} {sb.what}"
+            if gate is not None:
+                st.append("deferred", scenario_id=run.scenario_id, session_date=str(today), reason=gate,
+                          slot=slot.isoformat())
+                return f"{run.scenario_id} deferred to the next eligible session: {gate}"
             try:
                 result = self._run_scenario(run, today, slot)
             except StopBatch as sb:
                 self._stop(sb)
                 return f"stopped: {sb.scenario} {sb.what}"
-            ran_today += 1
+            if result == "DEFERRED":
+                return f"{run.scenario_id} deferred to the next eligible session"
             if result != PASS:
                 return f"stopped: {run.scenario_id} {result}"
+            prev = run
         self.x.notifier.hc_ping("batch idle/complete")
         return "batch complete" if all(st.outcome_of(r.scenario_id) == PASS for r in self.m.scenarios) else "idle"
 
-    def _next_slot(self, today: date, ran_today: int) -> Optional[datetime]:
-        now = self.x.now()
-        for hhmm in self.m.activation_slots_et[ran_today:]:
-            s = nyse.slot_dt(today, hhmm)
-            closed_by = s + timedelta(minutes=CLOSED_BY_MIN + 15)
-            if now <= s + timedelta(minutes=5) and closed_by.time() <= nyse.LAST_CYCLE:
-                return s
+    # ---- start gate (Phase 3A, L24 preflight deadline) ----------------------------------
+    def _activations_on(self, today: date) -> int:
+        return sum(1 for s in self.x.state.scenarios.values()
+                   if s.activation_attempted and s.session_date == str(today))
+
+    def _start_gate(self, run: ScenarioRun, prev: Optional[ScenarioRun], slot: datetime) -> Optional[str]:
+        """None = this scenario may start its preflight for this slot; otherwise the deferral reason.
+
+        * The preflight must START within [slot - 10 min, slot - 10 min + PREFLIGHT_START_GRACE]:
+          an orchestrator that arrives late (slow previous test, restart) never activates on that slot.
+        * The previous scenario in the batch must be PASS with cleanup independently verified
+          (cleanup_verified recorded) no later than this slot's preflight start.
+        """
+        now, deadline = self.x.now(), slot - PREFLIGHT_LEAD
+        if prev is not None:
+            ps = self.x.state.scenarios.get(prev.scenario_id)
+            if ps is None or ps.outcome != PASS:
+                return f"previous scenario {prev.scenario_id} is not PASS"
+            if not ps.cleanup_verified_at:
+                raise StopBatch(ACTION_REQUIRED, run.scenario_id,
+                                f"{prev.scenario_id} is PASS but has no recorded cleanup verification; "
+                                "not starting", True, self._broker_line())
+            if ts(ps.cleanup_verified_at) > deadline:
+                return (f"{prev.scenario_id} cleanup verified at {ts(ps.cleanup_verified_at).astimezone(nyse.ET):%H:%M:%S}"
+                        f" ET, after the {deadline.astimezone(nyse.ET):%H:%M} ET preflight deadline")
+        if now > deadline + PREFLIGHT_START_GRACE:
+            return f"preflight start {deadline.astimezone(nyse.ET):%H:%M} ET missed (now " \
+                   f"{now.astimezone(nyse.ET):%H:%M:%S} ET)"
         return None
 
-    # ---- one scenario ------------------------------------------------------------
     def _run_scenario(self, run: ScenarioRun, today: date, slot: datetime) -> str:
         spec, st, sid = SPECS[run.scenario_id], self.x.state, run.scenario_id
         if not spec.runnable_unattended:
             st.append("preflight_blocked", scenario_id=sid, reason=spec.blocker)
             raise StopBatch(ACTION_REQUIRED, sid, f"not runnable unattended: {spec.blocker}", True,
                             self._broker_line())
-        self._wait_until(slot - timedelta(minutes=10))
+        self._wait_until(slot - PREFLIGHT_LEAD)
+        late = self._start_gate(run, None, slot)        # re-check after waiting (clock may have moved)
+        if late is not None:
+            st.append("deferred", scenario_id=sid, session_date=str(today), reason=late, slot=slot.isoformat())
+            return "DEFERRED"
         pre = self.preflight(run)
         if pre["failures"]:
             st.append("preflight_blocked", scenario_id=sid, failures=pre["failures"])
@@ -133,6 +174,10 @@ class Engine:
                             self._broker_line())
         st.append("preflight_ok", scenario_id=sid, session_date=str(today), checks=pre["checks"])
         self._wait_until(slot)
+        if self.x.now() > slot + ACTIVATION_GRACE:
+            st.append("deferred", scenario_id=sid, session_date=str(today),
+                      reason="activation window passed after preflight", slot=slot.isoformat())
+            return "DEFERRED"
         expiry = slot + timedelta(minutes=30)
         request = f"{run.request}:until={nyse.until_utc_str(expiry)}"
         before = pre["checks"]

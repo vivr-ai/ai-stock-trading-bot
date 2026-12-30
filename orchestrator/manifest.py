@@ -11,7 +11,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 from .specs import SPECS
@@ -46,13 +46,32 @@ class Manifest:
     batch_expiry_utc: datetime
     max_sessions: int
     max_scenarios_per_session: int
-    activation_slots_et: Tuple[str, ...]     # e.g. ("10:15", "12:15")
+    activation_slots_et: Tuple[str, ...]     # e.g. ("10:15", "13:15"); slot k = k-th scenario of a session
     stop_conditions: Tuple[str, ...]
     raw: str                                 # canonical JSON
 
     @property
     def sha256(self) -> str:
         return hashlib.sha256(self.raw.encode()).hexdigest()
+
+
+RESTART_ALLOWANCE = timedelta(seconds=90)   # activation write -> bot running (observed 63 s on 4 Dec)
+EXPIRY_AFTER_SLOT = timedelta(minutes=30)    # request until= is slot + 30 min
+
+
+def slot_enters_before_expiry(slot: str) -> bool:
+    """True if the bot's first :00/:30 cycle after slot + restart is strictly before slot + 30 min
+    (d3befa1 refuses a request when now >= until). 10:15 -> 10:30 < 10:45 ok; 13:00 -> 13:30 >= 13:30 no."""
+    from . import nyse
+    s = nyse.slot_dt(date(2027, 1, 5), slot)
+    return nyse.next_cycle_after(s + RESTART_ALLOWANCE) < s + EXPIRY_AFTER_SLOT
+
+
+def slot_finishes_before_last_cycle(slot: str) -> bool:
+    from . import nyse
+    from .specs import CLOSED_BY_MIN
+    s = nyse.slot_dt(date(2027, 1, 5), slot)
+    return (s + timedelta(minutes=CLOSED_BY_MIN + 15)).time() <= nyse.LAST_CYCLE
 
 
 def canonical(d: dict) -> str:
@@ -113,9 +132,16 @@ def _validate(m: Manifest, now: datetime) -> None:
         raise ManifestError("max_scenarios_per_session must be 1 or 2 (see duration analysis)")
     if len(m.activation_slots_et) < m.max_scenarios_per_session:
         raise ManifestError("not enough activation slots for max_scenarios_per_session")
+    if list(m.activation_slots_et) != sorted(m.activation_slots_et):
+        raise ManifestError("activation slots must be in time order")
     for slot in m.activation_slots_et:
         if not re.fullmatch(r"(1[0-3]):(00|15|30|45)", slot):
             raise ManifestError(f"activation slot {slot} outside 10:00-13:45 ET")
+        if not slot_finishes_before_last_cycle(slot):
+            raise ManifestError(f"activation slot {slot}: test_closed would need a bot cycle after 15:30 ET")
+        if not slot_enters_before_expiry(slot):
+            raise ManifestError(f"activation slot {slot}: the bot's first cycle after the restart is at or "
+                                f"after the request expiry (slot + 30 min); the entry would be refused")
     if "any_fail_or_inconclusive_stops_batch" not in m.stop_conditions:
         raise ManifestError("stop condition any_fail_or_inconclusive_stops_batch is mandatory")
     seen_ids, seen_sc = set(), set()
@@ -165,7 +191,7 @@ def example_manifest(expiry_iso: str = "2027-01-31T21:00:00Z") -> Dict:
         "batch_expiry_utc": expiry_iso,
         "max_sessions": 4,
         "max_scenarios_per_session": 2,
-        "activation_slots_et": ["10:15", "12:15"],
+        "activation_slots_et": ["10:15", "13:15"],
         "stop_conditions": ["any_fail_or_inconclusive_stops_batch", "critical_alert_stops_batch",
                             "production_fingerprint_change_stops_batch"],
     }

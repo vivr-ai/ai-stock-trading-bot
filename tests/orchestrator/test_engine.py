@@ -29,6 +29,8 @@ class World:
         self.writes = []
         self.sent = []
         self.ambiguous_on_activation = False
+        self.cleanup_delay = timedelta(0)      # simulated slow cleanup verification
+        self.cleanup_ambiguous = False
 
     # clock
     def now(self):
@@ -48,6 +50,10 @@ class World:
         self.writes.append(dict(values))
         if values.get("STAGING_TEST_ENTRIES_ENABLED") == "true" and self.ambiguous_on_activation:
             raise AmbiguousWrite("no response")
+        if values.get("STAGING_TEST_ENTRIES_ENABLED") == "false":
+            if self.cleanup_ambiguous:
+                raise AmbiguousWrite("no response")
+            self.t += self.cleanup_delay
         self.vars.update(values)
         self.dep_n += 1
         self.epoch += 1
@@ -88,7 +94,9 @@ class World:
         m = self._mins()
         if m is None or self.script == "no_entry" or m < 16:
             return [], None
-        entry = {"client_order_id": "sTEST-VZ-t14", "side": "buy", "status": "filled", "type": "market"}
+        acts = [x for x in self.writes if x.get("STAGING_TEST_ENTRIES_ENABLED") == "true"]
+        rid = acts[-1]["STAGING_TEST_ENTRY_REQUEST"].split(":")[0] if acts else "t14"
+        entry = {"client_order_id": f"sTEST-VZ-{rid}", "side": "buy", "status": "filled", "type": "market"}
         stop = {"client_order_id": "leg", "side": "sell", "type": "stop", "status": "new"}
         if self.script == "stall":
             return [entry, stop], {"qty": "1"}
@@ -287,4 +295,4 @@ def test_two_scenarios_per_session_and_third_waits_for_next_session(tmp_path, st
     finally:
         World._broker = World._broker_orig
     acts = [x for x in w.writes if x["STAGING_TEST_ENTRIES_ENABLED"] == "true"]
-    assert len(acts) == 2 and acts[1]["STAGING_TEST_ENTRY_REQUEST"].endswith("until=20270104T1745Z")
+    assert len(acts) == 2 and acts[1]["STAGING_TEST_ENTRY_REQUEST"].endswith("until=20270104T1845Z")

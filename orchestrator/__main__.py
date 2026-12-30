@@ -3,6 +3,10 @@
   validate  --manifest FILE [--approved-sha256 HEX]   validate + print the hash (no network)
   run       --manifest FILE --approved-sha256 HEX      one cron run (Phase 3+ only; refuses
                                                        unless ORCH_LIVE=1 is set)
+  run       --manifest FILE [--approved-sha256 HEX] --dry-run
+                                                       read-only report: manifest + hash, config
+                                                       names, schedule, plan, run state; never
+                                                       writes anything, ignores ORCH_LIVE
 
 Phase 2: nothing here is deployed; 'run' is wired for Phase 3 and refuses to
 start without ORCH_LIVE=1 (and without every required variable).
@@ -29,14 +33,38 @@ def main(argv=None) -> int:
     v.add_argument("--approved-sha256")
     r = sub.add_parser("run")
     r.add_argument("--manifest", required=True)
-    r.add_argument("--approved-sha256", required=True)
+    r.add_argument("--approved-sha256")
+    r.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
     text = open(a.manifest, encoding="utf-8").read()
     if a.cmd == "validate":
         m = mf.load(text, a.approved_sha256)
         print(f"OK batch={m.batch_id} sha256={m.sha256} scenarios={mf.scenario_list(m)}")
         return 0
+    if a.dry_run:
+        return _dry_run(text, a.approved_sha256)
+    if not a.approved_sha256:
+        print("REFUSED: --approved-sha256 is required")
+        return 2
     return _run(text, a.approved_sha256)
+
+
+def _dry_run(text: str, sha) -> int:
+    """Phase 3A: no adapters are built here (no credentials are used); guards and preflight
+    are exercised only by tests with safe fixtures. Reads the run-state file if present."""
+    import json as _json
+    from .dryrun import dry_run
+    state_dir = os.environ.get("ORCH_STATE_DIR")
+    path = None
+    try:
+        from . import manifest as _mf
+        bid = _mf.load(text, None).batch_id
+        path = os.path.join(state_dir, f"{bid}.jsonl") if state_dir else None
+    except Exception:  # noqa: BLE001 - reported by dry_run itself
+        pass
+    rep = dry_run(text, sha, dict(os.environ), adapters=None, state_path=path)
+    print(_json.dumps(rep, indent=1, default=str))
+    return 0 if rep["ok"] else 1
 
 
 def _run(text: str, sha: str) -> int:
