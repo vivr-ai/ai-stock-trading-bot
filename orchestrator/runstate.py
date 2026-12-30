@@ -36,6 +36,7 @@ class ScenarioState:
     outcome: Optional[str] = None   # PASS / FAIL / INCONCLUSIVE / NOT_RUN
     activation_attempted: bool = False
     activation_result: Optional[str] = None   # applied / not_applied / ambiguous
+    activation_verified: Optional[bool] = None  # True only with read-back evidence of the exact values
     cleanup_attempted: int = 0
     activated_at: Optional[str] = None
     session_date: Optional[str] = None
@@ -132,6 +133,9 @@ class RunState:
             s.activation_result = ev.get("result")
             s.stage = "ACTIVE" if ev.get("result") == "applied" else "BLOCKED"
             s.activated_at = ev.get("t")
+            s.activation_verified = ev.get("verified") is True
+        elif k == "activation_verified":
+            s.activation_verified = True
         elif k == "cleanup_intent":
             s.stage, s.cleanup_attempted = "CLEANUP_INTENT", s.cleanup_attempted + 1
         elif k == "cleanup_verified":

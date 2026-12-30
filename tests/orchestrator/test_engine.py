@@ -31,6 +31,10 @@ class World:
         self.ambiguous_on_activation = False
         self.cleanup_delay = timedelta(0)      # simulated slow cleanup verification
         self.cleanup_ambiguous = False
+        self.dep_created = START - timedelta(days=1)   # creation time of the latest bot deployment
+        self.ids = {"projectId": "19062fd5-a8e4-474f-9df7-f5828b6db59b",
+                    "environmentId": "9e38c5ee-63e2-4a64-8272-8bc4342219f8",
+                    "serviceId": "7c411650-9c47-46ed-82ff-77255f976b65"}
 
     # clock
     def now(self):
@@ -41,10 +45,23 @@ class World:
 
     # railway
     def latest_deployment(self):
-        return {"id": f"dep{self.dep_n:05d}aaaa", "status": "SUCCESS", "meta": {"commitHash": "d3befa1"}}
+        return {"id": f"dep{self.dep_n:05d}aaaa", "status": "SUCCESS", "meta": {"commitHash": "d3befa1"},
+                "createdAt": self.dep_created.isoformat(), "serviceId": self.ids["serviceId"],
+                "environmentId": self.ids["environmentId"]}
+
+    def deployment_status(self, dep_id):
+        d = self.latest_deployment()
+        assert d["id"] == dep_id
+        return {k: d[k] for k in ("id", "status", "serviceId", "environmentId", "createdAt")}
+
+    def expected_ids(self):
+        return dict(self.ids)
 
     def test_variables(self):
         return dict(self.vars)
+
+    def verified_test_variables(self):
+        return self.test_variables()        # tests override test_variables / this to inject failures
 
     def upsert_test_variables(self, values):
         self.writes.append(dict(values))
@@ -57,6 +74,7 @@ class World:
         self.vars.update(values)
         self.dep_n += 1
         self.epoch += 1
+        self.dep_created = self.t
         if values.get("STAGING_TEST_ENTRIES_ENABLED") == "true":
             self.activated_at = self.t
 

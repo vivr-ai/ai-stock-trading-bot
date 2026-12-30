@@ -74,6 +74,29 @@ FROM pg_default_acl d LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace;
 -- V10. Installed extensions (some add PUBLIC-executable functions). Review.
 SELECT extname, extversion FROM pg_extension ORDER BY extname;
 
+-- V11. Public schema owner and ACL (decision A). A grant like "=UC/..." means PUBLIC has CREATE.
+--      The PG15 default does not apply to upgraded or restored databases, so read it, do not assume.
+SELECT n.nspname, pg_get_userbyid(n.nspowner) AS owner, n.nspacl,
+       has_schema_privilege('public', n.oid, 'CREATE') AS public_role_can_create
+FROM pg_namespace n WHERE n.nspname = 'public';
+
+-- V12. Database owner and every login role, with attributes (who runs the bot and schema changes?).
+SELECT pg_get_userbyid(d.datdba) AS database_owner FROM pg_database d WHERE d.datname = current_database();
+SELECT rolname, rolsuper, rolcreaterole, rolcreatedb, rolcanlogin FROM pg_roles
+WHERE rolname NOT LIKE 'pg\_%' ORDER BY rolname;
+
+-- V13. Owners of the 11 tables the orchestrator reads. They also show they exist with these exact names.
+SELECT c.relname, pg_get_userbyid(c.relowner) AS owner
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relname IN ('account_activities', 'bot_control', 'bot_lease', 'bot_lease_events',
+  'closed_trades', 'decisions', 'journal_events', 'ledger_outstanding', 'lot_exit_allocations',
+  'portfolio_snapshots', 'trades')
+ORDER BY c.relname;
+
+-- V14. Connection headroom for CONNECTION LIMIT 3.
+SELECT current_setting('max_connections')::int AS max_connections,
+       (SELECT count(*) FROM pg_stat_activity) AS connections_now;
+
 ROLLBACK;
 
 -- -------------------------------------------------------------------------------------

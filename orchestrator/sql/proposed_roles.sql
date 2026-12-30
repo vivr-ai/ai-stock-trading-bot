@@ -59,20 +59,39 @@ TO orchestrator_ro;
 COMMIT;
 
 -- -------------------------------------------------------------------------------------
--- DECISIONS FOR THE REVIEWER (not applied; each is DB-wide and affects every role):
---  A. PostgreSQL < 15: PUBLIC has CREATE on schema public, so this role could create its
---     own objects there. That does not modify bot data, but it allows search_path tricks
---     against other roles. Option: REVOKE CREATE ON SCHEMA public FROM PUBLIC. Check first
---     that the bot's own role owns the schema or holds CREATE directly. From PG15, PUBLIC
---     no longer has this privilege.
---  B. PUBLIC holds TEMPORARY on every database. A temporary table cannot touch bot data.
---     Revoking it is DB-wide (REVOKE TEMPORARY ON DATABASE <db> FROM PUBLIC) and could
---     affect the bot. Recommendation: accept, and record it.
---  C. PUBLIC holds EXECUTE on functions. This is a write side channel only if a SECURITY
---     DEFINER function owned by a privileged role can write. The verification script lists
---     any such function. If any exists: REVOKE EXECUTE ON FUNCTION … FROM PUBLIC, or grant
---     it by exception.
---  D. Row-level security: if any listed table has RLS enabled with no policy for this role,
---     SELECT silently returns zero rows. The verifier would then see "missing" rows and
---     yield INCONCLUSIVE or FAIL, never PASS. The verification script checks relrowsecurity.
+-- DECISIONS FOR THE REVIEWER (Gate A review, 31 Dec 2026). None is applied by this
+-- script. Each is DB-wide and affects every role, so each needs separate operator approval.
+--
+-- This script makes NO database-wide change. Its only REVOKE is
+-- "REVOKE CREATE ON SCHEMA public FROM orchestrator_ro", which applies to this role only.
+-- It removes a direct grant if one exists, and cannot remove a privilege the role
+-- receives through PUBLIC.
+--
+--  A. PUBLIC CREATE on schema public.
+--     * Fact: the PG15 default (no CREATE for PUBLIC) applies only to new clusters and
+--       newly created databases. Upgraded or restored databases KEEP the old grant,
+--       whatever the server version. Read the live ACL first (verify script V11).
+--     * Not needed for the orchestrator's own safety: with or without it, orchestrator_ro
+--       cannot modify bot data (tested). The only risk it adds is that a stolen
+--       orchestrator_ro password could create objects in public (CVE-2018-1058 class).
+--     * A privilege granted through PUBLIC cannot be revoked for one role.
+--     * The bot's scripts/apply_schema.py runs CREATE TABLE/INDEX IF NOT EXISTS, so the
+--       role that runs schema changes needs CREATE itself (owner, superuser or a direct
+--       grant). It must not rely on PUBLIC.
+--     * Recommended: if V11 shows no PUBLIC CREATE, do nothing. If it does, revoke from
+--       PUBLIC only after V12/V13 show that the bot's DB user owns the schema or is a
+--       superuser, and that no other role depends on PUBLIC CREATE. Run it as a separate,
+--       approved, reversible step:
+--           REVOKE CREATE ON SCHEMA public FROM PUBLIC;   -- undo: GRANT CREATE ON SCHEMA public TO PUBLIC;
+--  B. PUBLIC TEMPORARY. A temporary table cannot touch bot data. Revoking is DB-wide.
+--     Recommended: ACCEPT. No change.
+--  C. PUBLIC EXECUTE and SECURITY DEFINER functions. This is a write channel only through
+--     a SECURITY DEFINER function owned by a privileged role. The repo schema has none;
+--     extensions might (V8, V10). Recommended: if V8 is empty, accept. Otherwise revoke
+--     EXECUTE on those functions from PUBLIC case by case, as a separate approval.
+--  D. Row-level security. If any of the 11 tables has RLS enabled with no policy for this
+--     role, SELECT returns zero rows silently. Verification would then be
+--     INCONCLUSIVE/FAIL, never a false PASS. The repo schema has none. Recommended: V4
+--     must show rls_enabled = false on all 11. Otherwise stop and redesign; do NOT add
+--     BYPASSRLS.
 -- -------------------------------------------------------------------------------------

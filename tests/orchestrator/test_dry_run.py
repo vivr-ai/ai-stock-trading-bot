@@ -46,7 +46,8 @@ class Recording(World):
     def __getattribute__(self, item):
         if not item.startswith("_") and item not in ("touched", "t", "vars", "writes", "sent", "script",
                                                       "activated_at", "dep_n", "epoch", "cleanup_delay",
-                                                      "cleanup_ambiguous", "ambiguous_on_activation"):
+                                                      "cleanup_ambiguous", "ambiguous_on_activation",
+                                                      "dep_created", "ids"):     # fake-internal state
             object.__getattribute__(self, "touched").append(item)
         return object.__getattribute__(self, item)
 

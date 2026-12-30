@@ -176,10 +176,16 @@ class RailwayStaging:
         d = self._read(q, {"p": self.t.project_id, "e": self.t.environment_id, "s": self.t.bot_service_id})
         edges = ((d.get("deployments") or {}).get("edges") or [])
         node = edges[0]["node"] if edges else None
-        if node and (node.get("serviceId") not in (None, self.t.bot_service_id)
-                     or node.get("environmentId") not in (None, self.t.environment_id)):
+        # R16 (3B2A): identity must be POSITIVELY established; a missing id is not a match.
+        if node and (node.get("serviceId") != self.t.bot_service_id
+                     or node.get("environmentId") != self.t.environment_id):
             raise RailwayReadError("deployment does not belong to the bot service / staging environment")
         return node
+
+    def expected_ids(self) -> Dict[str, str]:
+        """The configured target (no network). Used by the engine to re-check identity."""
+        return {"projectId": self.t.project_id, "environmentId": self.t.environment_id,
+                "serviceId": self.t.bot_service_id}
 
     def deployment_status(self, deployment_id: str) -> dict:
         q = "query($id:String!){deployment(id:$id){id status serviceId environmentId createdAt}}"
@@ -221,7 +227,38 @@ class RailwayStaging:
         del allv
         return out
 
-    # ---- the only write (NOT invoked in Phase 3B1) -----------------------------------------
+    def verified_test_variables(self) -> Dict[str, str]:
+        """R16 (Phase 3B2A): the FRESH read that must precede every variable mutation and every
+        read-back. Stricter than test_variables():
+          * the token must belong to the target staging project AND environment (projectToken);
+          * the variables map must be a non-empty map of strings (an empty map can mean a wrong
+            service id or an unusable response, and must never be read as "cleared");
+          * if Railway-provided identity variables (RAILWAY_PROJECT_ID / RAILWAY_ENVIRONMENT_ID /
+            RAILWAY_SERVICE_ID) are present they must equal the target. Whether the API returns
+            them is UNVERIFIED (Gate B read-only check); their absence is not a failure.
+        Any failure raises RailwayReadError; no value is ever included in an error message."""
+        pt = self.project_token()
+        if not pt["matches_target"]:
+            raise RailwayReadError("token is not scoped to the target staging project/environment")
+        q = "query($p:String!,$e:String!,$s:String!){variables(projectId:$p,environmentId:$e,serviceId:$s)}"
+        d = self._read(q, {"p": self.t.project_id, "e": self.t.environment_id, "s": self.t.bot_service_id})
+        allv = d.get("variables")
+        if not isinstance(allv, dict) or not allv:
+            raise RailwayReadError("variables returned no map or an empty map")
+        if any(not isinstance(k, str) or not isinstance(v, str) for k, v in allv.items()):
+            del allv
+            raise RailwayReadError("variables map is malformed (non-string entries)")
+        for key, want in (("RAILWAY_PROJECT_ID", self.t.project_id),
+                          ("RAILWAY_ENVIRONMENT_ID", self.t.environment_id),
+                          ("RAILWAY_SERVICE_ID", self.t.bot_service_id)):
+            if key in allv and allv[key] != want:
+                del allv
+                raise RailwayReadError("variables map belongs to another service/environment")
+        out = {k: allv.get(k, "") for k in TEST_VARIABLES}
+        del allv
+        return out
+
+    # ---- the only write (NOT invoked in Phase 3B1 / 3B2A) -----------------------------------
     def upsert_test_variables(self, values: Dict[str, str]) -> None:
         """ONE call, all three variables, replace=false, default deploy behaviour.
         Raises RefusedLocally (nothing sent), RailwayRejected (definitely not executed) or
@@ -250,6 +287,11 @@ def activation_values(request_with_until: str, faults: str) -> Dict[str, str]:
 
 
 CLEARED = {"STAGING_TEST_ENTRIES_ENABLED": "false", "STAGING_TEST_ENTRY_REQUEST": "", "STAGING_FAULTS": ""}
+
+
+def well_formed(v) -> bool:
+    """Exactly the three test variables, all strings (R16 fresh-read shape check)."""
+    return isinstance(v, dict) and set(v) == set(TEST_VARIABLES) and all(isinstance(x, str) for x in v.values())
 
 
 def is_cleared(v: Dict[str, str]) -> bool:

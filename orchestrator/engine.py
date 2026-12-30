@@ -12,6 +12,18 @@ Hard rules: no broker writes exist; never redeploy/restart the bot except
 through the single cleanup variable write, and never while an exit is
 unresolved (position open, or an exit order working); never retry an
 ambiguous write; an intent without a result after a restart is AMBIGUOUS.
+
+R16 invariants (Phase 3B2A):
+  * Every variable mutation is immediately preceded by a successful, well-formed, identity-
+    checked FRESH read (railway.verified_test_variables). A failed, malformed, incomplete or
+    wrong-target read means NO write, a durable "mutation_refused" record and a CRITICAL stop.
+    Nothing is retried and nothing is inferred to be clear.
+  * No no-op mutation: if the fresh values already equal the intended values, nothing is sent.
+  * cleanup_verified is recorded ONLY with positive evidence that the bot is running a NEW
+    deployment of the right service/environment created after a clear the orchestrator itself
+    performed, paused, with an advanced and fresh lease held by that deployment, broker flat.
+    Variables found already CLEARED without such a record (someone else cleared them, at an
+    unknown time) cannot be proven to have reached the running bot: CRITICAL, no write.
 """
 from __future__ import annotations
 
@@ -26,7 +38,7 @@ from .db_ro import SCHEMA_OBJECTS, DbReadError, copied_count
 from .manifest import Manifest, ScenarioRun
 from .notify import ACTION_REQUIRED, CRITICAL, Message
 from .railway_api import (CLEARED, AmbiguousWrite, RailwayError, RailwayRejected, RefusedLocally,
-                          activation_values, is_cleared)
+                          activation_values, is_cleared, well_formed)
 from .runstate import RunState
 from .specs import CLOSED_BY_MIN, ENTRY_BY_MIN, EXIT_START_MIN, SPECS
 from .verify import (FAIL, INCONCLUSIVE, PASS, BrokerData, broker_results, journal_results, ledger_results,
@@ -42,6 +54,7 @@ LEASE_FRESH_S = 120
 PREFLIGHT_LEAD = timedelta(minutes=10)            # preflight starts at slot - 10 (13:05 for 13:15)
 PREFLIGHT_START_GRACE = timedelta(seconds=60)
 ACTIVATION_GRACE = timedelta(seconds=60)          # no activation later than slot + 60 s
+CLOCK_SKEW = timedelta(seconds=60)                # tolerance between our clock and Railway createdAt
 
 
 @dataclass
@@ -324,15 +337,36 @@ class Engine:
             raise StopBatch(CRITICAL, sid, "run-state file changed underneath this process (another writer?); "
                                            "refusing to activate", True, self._broker_line())
         values = activation_values(request, faults)
+        # R16: fresh read immediately before the write (the preflight read may be minutes old).
+        v = self._fresh_read(sid, "activation", safe=True)
+        if v == values:
+            self._refuse_mutation(sid, "activation", "test controls already hold exactly the requested "
+                                  "values (armed outside this run?); no-op write refused", safe=False)
+        if not is_cleared(v):
+            self._refuse_mutation(sid, "activation", "test controls are no longer cleared since preflight",
+                                  safe=False)
         st.append("activation_intent", scenario_id=sid, request=request, faults=faults)
         reason = ""
+        response, rb = None, None
         try:
             self.x.railway.upsert_test_variables(values)
-            result = "applied"
+            response = "true"
+            # Verify through a subsequent read. A contradicting read-back is ambiguous. An
+            # unavailable read-back after an explicit `true` (operator-approved, 3B2B) is recorded
+            # as applied-but-UNVERIFIED: broker-first monitoring continues, later reads may verify
+            # it, and the scenario can never be PASS unless it is verified. Never re-sent.
+            rb = self._read_back(values)
+            if rb == "applied":
+                result = "applied"
+            elif rb == "unreadable":
+                result, reason = "applied", "write returned true; read-back unavailable; activation not verified"
+            else:
+                result, reason = "ambiguous", f"write returned true but read-back {rb}"
         except AmbiguousWrite as exc:
             # Applied only if the read-back shows exactly our values; anything else (incl. a
             # cleared read-back, which may be stale) stays ambiguous. Never retried.
-            result, reason = ("applied" if self._read_back(values) == "applied" else "ambiguous"), str(exc)
+            response, rb = "ambiguous", self._read_back(values)
+            result, reason = ("applied" if rb == "applied" else "ambiguous"), str(exc)
         except RefusedLocally as exc:
             result, reason = "not_applied", f"refused locally (nothing sent): {exc}"
         except RailwayRejected as exc:
@@ -342,7 +376,9 @@ class Engine:
             reason = f"rejected by API: {exc}; read-back {rb}"
         except RailwayError as exc:
             result, reason = "ambiguous", f"unclassified error: {exc}"
-        st.append("activation_result", scenario_id=sid, result=result, reason=reason[:300])
+        st.append("activation_result", scenario_id=sid, result=result, reason=reason[:300],
+                  response=response, read_back=rb, verified=(result == "applied" and rb == "applied"))
+        self._activation_values = {sid: values}
         if result == "not_applied":
             st.append("outcome", scenario_id=sid, outcome="NOT_RUN", reason="activation definitely not applied")
             raise StopBatch(ACTION_REQUIRED, sid, "activation was not applied; nothing is running", True,
@@ -352,11 +388,42 @@ class Engine:
                                            "backstops own the controls", False, self._broker_line())
         self._await_new_deployment(sid, before)
 
+    # ---- approved 3B2B: later verification of an unverified activation (reads only) ------
+    def _activation_unverified(self, sid: str) -> bool:
+        s = self.x.state.scenarios.get(sid)
+        return bool(s and s.activation_result == "applied" and s.activation_verified is not True)
+
+    def _check_activation(self, sid: str, v: Optional[Dict[str, str]] = None, source: str = "later read") -> None:
+        """While an activation is applied-but-unverified: a well-formed, identity-checked read of the
+        exact intended values records activation_verified; any other well-formed values are a
+        contradiction (CRITICAL, no write). An unavailable read proves nothing and changes nothing."""
+        if not self._activation_unverified(sid):
+            return
+        values = (getattr(self, "_activation_values", None) or {}).get(sid)
+        if values is None:
+            return                                    # values unknown: stays unverified (never PASS)
+        if v is None:
+            try:
+                v = self.x.railway.verified_test_variables()
+            except RailwayError:
+                return
+        if not well_formed(v):
+            return
+        if v == values:
+            self.x.state.append("activation_verified", scenario_id=sid, source=source)
+            return
+        self.x.state.append("activation_contradicted", scenario_id=sid, source=source)
+        raise StopBatch(CRITICAL, sid, f"activation outcome AMBIGUOUS: {source} contradicts the values "
+                                       "Railway confirmed; no further write", False, self._broker_line())
+
     def _read_back(self, values: Dict[str, str]) -> str:
+        """applied / not_applied / ambiguous / unreadable. 'unreadable' never proves anything."""
         try:
-            v = self.x.railway.test_variables()
+            v = self.x.railway.verified_test_variables()
         except RailwayError:
-            return "ambiguous"
+            return "unreadable"
+        if not well_formed(v):
+            return "unreadable"
         if all(v.get(k, "") == values[k] for k in values):
             return "applied"
         if is_cleared(v):
@@ -402,6 +469,7 @@ class Engine:
             fast = t_act + timedelta(minutes=EXIT_START_MIN - 2) <= now <= flat_deadline
             self.x.sleep(POLL_FAST_S if fast else POLL_SLOW_S)
             now = self.x.now()
+            self._check_activation(sid)                 # reads only; no-op once verified
             try:
                 orders, pos = self._live(t_act - timedelta(minutes=5))
             except AlpacaReadError as exc:
@@ -448,16 +516,104 @@ class Engine:
                 raise StopBatch(CRITICAL, sid, "exit not resolved by its deadline (stalled)", False,
                                 self._broker_line(pos, orders))
 
-    # ---- cleanup (idempotent, one write) -------------------------------------------
-    def _cleanup(self, sid: str, before: dict) -> None:
+    # ---- R16 helpers ------------------------------------------------------------------
+    def _refuse_mutation(self, sid: str, purpose: str, why: str, safe: bool) -> None:
+        """No variable write is sent. Durable record + CRITICAL stop. Never retried."""
+        try:
+            self.x.state.append("mutation_refused", scenario_id=sid, purpose=purpose, reason=why[:300])
+        except Exception as exc:  # noqa: BLE001 - stopping matters more than recording
+            logger.critical("could not record mutation_refused: %s", type(exc).__name__)
+        raise StopBatch(CRITICAL, sid, f"{purpose}: no variable write sent - {why}", safe, self._broker_line())
+
+    def _fresh_read(self, sid: str, purpose: str, safe: bool) -> Dict[str, str]:
+        try:
+            v = self.x.railway.verified_test_variables()
+        except RailwayError as exc:
+            self._refuse_mutation(sid, purpose, f"fresh variable read failed: {exc}", safe)
+        if not well_formed(v):
+            self._refuse_mutation(sid, purpose, "fresh variable read malformed or incomplete", safe)
+        return dict(v)
+
+    def _identity_ok(self, dep: Optional[dict]) -> bool:
+        try:
+            ids = self.x.railway.expected_ids()
+        except Exception:  # noqa: BLE001 - unknown target = not established
+            return False
+        return bool(dep) and dep.get("serviceId") == ids.get("serviceId") and \
+            dep.get("environmentId") == ids.get("environmentId")
+
+    def _bot_baseline(self, sid: str, purpose: str) -> dict:
+        """Deployment + lease epoch immediately before a cleanup write; without it the cleanup
+        could never be verified, so no write is sent."""
+        try:
+            dep = self.x.railway.latest_deployment()
+            s = self.x.db.state()
+        except (RailwayError, DbReadError) as exc:
+            self._refuse_mutation(sid, purpose, f"pre-write deployment/lease read failed: {exc}", False)
+        epoch = (s or {}).get("lease_epoch")
+        if not dep or not dep.get("id") or not self._identity_ok(dep) or ts(dep.get("createdAt")) is None \
+                or not isinstance(epoch, int) or isinstance(epoch, bool):
+            self._refuse_mutation(sid, purpose, "pre-write deployment/lease evidence incomplete or not the "
+                                                "bot service/staging environment", False)
+        return {"prior_deployment": dep["id"], "prior_created": str(dep.get("createdAt")), "prior_epoch": epoch}
+
+    def _own_clear(self, sid: str) -> Optional[dict]:
+        """The latest durable record of a clear THIS orchestrator performed for sid, if any."""
+        for ev in reversed(self.x.state.events):
+            if ev.get("kind") == "cleanup_result" and ev.get("scenario_id") == sid and ev.get("result") == "applied":
+                return ev
+        return None
+
+    def _verify_bot_running_cleared(self, sid: str, base: dict, clear_at: datetime) -> None:
+        """Records cleanup_verified only with ALL evidence; otherwise cleanup_unverified + CRITICAL."""
         st = self.x.state
         try:
-            if is_cleared(self.x.railway.test_variables()):
-                st.append("cleanup_verified", scenario_id=sid, note="already clear")
-                return
-        except RailwayError:
-            pass
-        # Never while an exit could be unresolved:
+            v = self.x.railway.verified_test_variables()
+            dep = self.x.railway.latest_deployment()
+            dep2 = self.x.railway.deployment_status(dep["id"]) if dep and dep.get("id") else None
+            s = self.x.db.state()
+            pos, opn = self.x.alpaca.positions(), self.x.alpaca.open_orders()
+        except (RailwayError, DbReadError, AlpacaReadError) as exc:
+            st.append("cleanup_unverified", scenario_id=sid, problems=[f"read failed: {exc}"[:300]])
+            raise StopBatch(CRITICAL, sid, f"cleanup unverifiable: {exc}", False, "unknown")
+        problems = []
+        if not well_formed(v) or v != CLEARED:
+            problems.append("test variables not exactly CLEARED")
+        if not dep or not dep2:
+            problems.append("no bot deployment found")
+        else:
+            if not self._identity_ok(dep) or not self._identity_ok(dep2) or dep2.get("id") != dep.get("id"):
+                problems.append("deployment not the bot service / staging environment")
+            if dep.get("id") == base.get("prior_deployment"):
+                problems.append("no deployment newer than the one running before the clear")
+            if dep2.get("status") != "SUCCESS":
+                problems.append(f"new deployment status {dep2.get('status')}")
+            created, prior = ts(dep2.get("createdAt") or dep.get("createdAt")), ts(base.get("prior_created"))
+            if created is None or prior is None:
+                problems.append("deployment creation time unavailable")
+            elif created <= prior or created < clear_at - CLOCK_SKEW:
+                problems.append("deployment information is stale (created before the clear)")
+        if s.get("paused") is not True:
+            problems.append("bot not confirmed paused")
+        epoch = s.get("lease_epoch")
+        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch <= base.get("prior_epoch", 1 << 62):
+            problems.append("lease epoch has not advanced")
+        if not dep or not str(s.get("lease_holder") or "").startswith(str(dep.get("id"))[:8]):
+            problems.append("lease holder is not the new deployment")
+        renewed, db_now = s.get("lease_renewed_at"), s.get("db_now")
+        if not renewed or not db_now or (db_now - renewed).total_seconds() > LEASE_FRESH_S:
+            problems.append("lease not renewing (stale)")
+        if pos or opn:
+            problems.append("broker not flat")
+        if problems:
+            st.append("cleanup_unverified", scenario_id=sid, problems=problems)
+            raise StopBatch(CRITICAL, sid, f"cleanup verification failed: {problems}", False, self._broker_line())
+        st.append("cleanup_verified", scenario_id=sid, deployment=dep["id"], lease_epoch=epoch)
+
+    # ---- cleanup (one write, evidence-verified) ------------------------------------
+    def _cleanup(self, sid: str, before: dict) -> None:
+        st = self.x.state
+        # 1 Never while an exit could be unresolved:
         try:
             pos, opn = self.x.alpaca.positions(), self.x.alpaca.open_orders()
         except AlpacaReadError as exc:
@@ -465,12 +621,27 @@ class Engine:
         if pos or opn:
             raise StopBatch(CRITICAL, sid, "not flat at cleanup time; controls left as they are", False,
                             self._broker_line())
-        before_state = None
-        try:
-            before_state = self.x.db.state()
-        except DbReadError:
-            pass
-        st.append("cleanup_intent", scenario_id=sid)
+        # 2 R16: fresh read; a failed read is never "probably clear" and never leads to a write.
+        v = self._fresh_read(sid, "cleanup", safe=False)
+        if v != CLEARED:
+            self._check_activation(sid, v, source="pre-cleanup fresh read")
+        if v == CLEARED:
+            # 3a Already exactly CLEARED: no write (no-op refused). Verify only against a clear this
+            #    orchestrator performed; any other clear has an unknown time, so the running bot
+            #    cannot be shown to have received it.
+            own = self._own_clear(sid)
+            if own is None:
+                st.append("cleanup_unverified", scenario_id=sid,
+                          problems=["variables already CLEARED but not by this orchestrator; the time of the "
+                                    "clear is unknown, so the running deployment cannot be shown to have it"])
+                raise StopBatch(CRITICAL, sid, "test variables found already CLEARED by someone else; cleanup "
+                                               "not verified and no write sent", False, self._broker_line())
+            self._verify_bot_running_cleared(sid, own, ts(own.get("clear_at")) or ts(own.get("t")))
+            return
+        # 3b One write.
+        base = self._bot_baseline(sid, "cleanup")
+        intent = st.append("cleanup_intent", scenario_id=sid, **base)
+        clear_at = ts(intent["t"])
         try:
             self.x.railway.upsert_test_variables(dict(CLEARED))
         except (AmbiguousWrite, RailwayRejected) as exc:
@@ -479,18 +650,10 @@ class Engine:
                                 True, self._broker_line())
         except RailwayError as exc:
             raise StopBatch(CRITICAL, sid, f"cleanup refused: {exc}", True, self._broker_line())
-        self._await_new_deployment(sid, {"deployment": before.get("deployment") if before else None,
-                                         "db": {"lease_epoch": (before_state or {}).get("lease_epoch")}})
-        try:
-            v = self.x.railway.test_variables()
-            s = self.x.db.state()
-            pos, opn = self.x.alpaca.positions(), self.x.alpaca.open_orders()
-        except (RailwayError, DbReadError, AlpacaReadError) as exc:
-            raise StopBatch(CRITICAL, sid, f"cleanup unverifiable: {exc}", True, "unknown")
-        ok = is_cleared(v) and s.get("paused") is True and not pos and not opn
-        if not ok:
-            raise StopBatch(CRITICAL, sid, "cleanup verification failed", True, self._broker_line())
-        st.append("cleanup_verified", scenario_id=sid, lease_epoch=s.get("lease_epoch"))
+        st.append("cleanup_result", scenario_id=sid, result="applied", clear_at=intent["t"], **base)
+        self._await_new_deployment(sid, {"deployment": {"id": base["prior_deployment"]},
+                                         "db": {"lease_epoch": base["prior_epoch"]}})
+        self._verify_bot_running_cleared(sid, base, clear_at)
 
     # ---- verification + outcome ----------------------------------------------------
     def _verify_and_record(self, run: ScenarioRun, spec, t_act: datetime, facts_extra: dict) -> str:
@@ -533,7 +696,16 @@ class Engine:
         clean = self.x.state.scenarios[sid].stage == "CLEANED"
         from .verify import Result
         results.append(Result("C-CLEANUP", PASS if clean else INCONCLUSIVE, "", "BROKER"))
+        act_ok = self.x.state.scenarios[sid].activation_verified is True
+        results.append(Result("C-ACTIVATION", PASS if act_ok else INCONCLUSIVE,
+                              "" if act_ok else "activation never independently verified", "BROKER"))
         verdict, final = outcome(spec, run.criteria, run.accepted_invariant_criteria, results)
+        if not act_ok and verdict == PASS:
+            # Approved condition G: Railway's `true` alone is never enough for PASS.
+            verdict = INCONCLUSIVE
+            final = dict(final)
+            final["C-ACTIVATION"] = Result("C-ACTIVATION", INCONCLUSIVE, "activation never independently verified",
+                                           "BROKER")
         evidence["criteria"] = {cid: {"status": r.status, "evidence": r.evidence, "detail": r.detail}
                                 for cid, r in final.items()}
         evidence["outcome"] = verdict
@@ -541,8 +713,8 @@ class Engine:
         self.x.state.append("outcome", scenario_id=sid, outcome=verdict)
         if verdict != PASS:
             failing = [cid for cid, r in final.items() if r.status != PASS]
-            sev = CRITICAL if any(cid in ("C-GAP", "C-ONESELL", "C-FLAT") and final[cid].status == FAIL
-                                  for cid in final) else ACTION_REQUIRED
+            sev = CRITICAL if (not act_ok) or any(cid in ("C-GAP", "C-ONESELL", "C-FLAT") and final[cid].status == FAIL
+                                                  for cid in final) else ACTION_REQUIRED
             self._stop(StopBatch(sev, sid, f"{verdict}: {failing}", True, self._broker_line()))
         return verdict
 

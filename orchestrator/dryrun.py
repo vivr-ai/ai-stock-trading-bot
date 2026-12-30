@@ -34,7 +34,7 @@ ALPACA_READS = frozenset({"verify_account", "orders", "open_orders", "position",
 DB_READS = frozenset({"state", "schema_objects", "request_events", "buy_decisions_since", "journal",
                       "lease_events", "ledger", "fingerprint_ok"})
 RAILWAY_READS = frozenset({"project_token", "latest_deployment", "deployment_status", "deployment_logs",
-                           "test_variables"})
+                           "test_variables", "verified_test_variables", "expected_ids"})
 STATE_READS = frozenset({"scenarios", "events", "batch_stopped", "may_activate", "ambiguous_activation",
                          "outcome_of", "deferred_on", "batch_id", "manifest_sha256", "torn_tail"})
 MUTATION_WORDS = ("upsert", "append", "write", "report", "hc_", "flush", "send", "submit", "cancel",

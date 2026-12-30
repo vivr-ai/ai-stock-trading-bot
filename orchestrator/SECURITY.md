@@ -1,4 +1,4 @@
-# Security and permissions assessment (updated Phase 3B1, 30 Dec 2026)
+# Security and permissions assessment (updated Gate A, 31 Dec 2026)
 
 Each control is labelled:
 * **platform**: enforced by Railway, Alpaca or PostgreSQL;
@@ -50,6 +50,17 @@ Application safeguards. None of these is a Railway permission boundary:
   deploymentLogs, variables.
 * Error classification (R8) never treats an unanswered or 200-with-errors mutation as failed.
   It never retries, and always reads back.
+
+**R2 — ACCEPTED BY OPERATOR (31 Dec 2026), subject to re-audit.**
+* The operator manually audited the production (`adaptable-hope`) and staging
+  (`trading-bot-staging`) Railway variables and attests that no production credentials are in
+  staging.
+* This is an operator attestation, not verified by Claude. The token's staging-wide reach
+  remains a consciously accepted residual risk.
+* Re-audit before production goes LIVE and whenever production or shared credentials change.
+* Production LIVE credentials must never be copied into staging.
+* Production PAPER credentials are production credentials and stay segregated too.
+* See RISK_REGISTER.md. This does not prove the token's permissions; R1 stays open.
 
 **Residual (none):** a bug, a code change or a leaked token could change any staging variable,
 redeploy any staging service, or read the staging secrets. The mitigations are review, the

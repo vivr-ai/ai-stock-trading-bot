@@ -20,7 +20,8 @@ boundary; see SECURITY.md). Batch scope, timing and evidence classes: BATCH_AND_
 | `run --dry-run` | **Implemented**: read-only report; ignores ORCH_LIVE; allowlist proxies make writes unreachable |
 | Batch manifest | **No final hash.** `manifests/example_batch.json` is an example (placeholder expiry) |
 | Railway GraphQL operations | Validated offline against Railway's public CLI schema (6/6 valid); not yet exercised live. Project-token write permission unresolved (R1) |
-| Risk register and next gate | RISK_REGISTER.md |
+| Risk register and Gate A decision register | RISK_REGISTER.md |
+| CRITICAL alert and human-response policy (proposed) | OPERATIONS_POLICY.md |
 
 ## Modules
 
@@ -46,6 +47,7 @@ boundary; see SECURITY.md). Batch scope, timing and evidence classes: BATCH_AND_
 * Slot k of a session is used only by that session's k-th scenario (10:15, 13:15 ET). Preflight must start within 60 s of slot − 10 min; activation within 60 s of the slot. A later scenario needs the previous one PASS with cleanup verified before its preflight start, else it is deferred to the next session.
 * R4: before any scheduling, an activated scenario without a terminal outcome (or a torn run-state record) halts the process with CRITICAL. No writes, no external calls, exit 4. A human must review.
 * R8: Railway errors are classified per Railway's documented semantics. An unanswered or 200-with-errors mutation is ambiguous, never "failed"; nothing is retried; read-back is required.
+* R16: every variable write is preceded by a fresh, identity-checked read; no no-op write is ever sent; `cleanup_verified` needs deployment, lease, paused and broker-flat evidence; an activation that Railway confirmed but no read has verified can never be PASS. See RISK_REGISTER.md.
 * One activation per scenario, ever. An intent without a recorded result (crash) is AMBIGUOUS → CRITICAL, never retried.
 * No variable write (= redeploy) while a position or working exit order exists.
 * The next scenario starts only after PASS and verified cleanup. FAIL, INCONCLUSIVE, NOT_RUN or CRITICAL stops the batch for good.
