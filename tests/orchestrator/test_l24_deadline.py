@@ -98,7 +98,7 @@ def test_ambiguous_cleanup_stops_and_l24_does_not_activate(tmp_path, stub_verify
     w.cleanup_ambiguous = True
     eng, st = _eng(tmp_path, w, _m())
     out = eng.run_today()
-    assert "cleanup outcome ambiguous" in out and st.batch_stopped
+    assert "cleanup outcome not confirmed" in out and st.batch_stopped
     assert len(_acts(w)) == 1 and st.scenarios["T6"].cleanup_verified_at is None
     assert any(s == CRITICAL for s, _ in w.sent)
 

@@ -81,29 +81,42 @@ def _run(text: str, sha: str) -> int:
         return 2
     from .alpaca_ro import AlpacaReadOnly
     from .db_ro import StagingDbReader
-    from .engine import Deps, Engine
+    from .engine import Deps
     from .evidence import file_sink
     from .notify import Notifier
     from .railway_api import RailwayStaging, Target
-    from .runstate import RunState
+    from .runner import run_locked
 
     m = mf.load(text, sha)
     state_dir = os.environ["ORCH_STATE_DIR"]
-    deps = Deps(
-        alpaca=AlpacaReadOnly(os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"], m.account_suffix),
-        db=StagingDbReader(os.environ["DATABASE_URL_READONLY"]),
-        railway=RailwayStaging(os.environ["RAILWAY_TOKEN"],
-                               Target(os.environ["ORCH_STAGING_PROJECT_ID"], os.environ["ORCH_STAGING_ENV_ID"],
-                                      os.environ["ORCH_BOT_SERVICE_ID"]), STAGING_PROJECT_ID),
-        notifier=Notifier(os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", ""),
-                          os.environ.get("HEALTHCHECK_ORCH_URL", ""),
-                          enabled=os.environ.get("ORCH_NOTIFY") == "1"),
-        state=RunState(os.path.join(state_dir, f"{m.batch_id}.jsonl"), m.batch_id, m.sha256),
-        sleep=__import__("time").sleep,
-        evidence_sink=file_sink(os.path.join(state_dir, "evidence"), m.batch_id),
-    )
-    print(Engine(m, deps).run_today())
-    return 0
+
+    def build_deps(state, lock):
+        # Called by run_locked ONLY after the process lock is held and the run state is read.
+        return Deps(
+            alpaca=AlpacaReadOnly(os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"], m.account_suffix),
+            db=StagingDbReader(os.environ["DATABASE_URL_READONLY"]),
+            railway=RailwayStaging(os.environ["RAILWAY_TOKEN"],
+                                   Target(os.environ["ORCH_STAGING_PROJECT_ID"], os.environ["ORCH_STAGING_ENV_ID"],
+                                          os.environ["ORCH_BOT_SERVICE_ID"]), STAGING_PROJECT_ID),
+            notifier=Notifier(os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", ""),
+                              os.environ.get("HEALTHCHECK_ORCH_URL", ""),
+                              enabled=os.environ.get("ORCH_NOTIFY") == "1"),
+            state=state,
+            sleep=__import__("time").sleep,
+            evidence_sink=file_sink(os.path.join(state_dir, "evidence"), m.batch_id),
+            lock=lock,
+        )
+
+    def fatal_notify(what):
+        from .notify import CRITICAL, Message
+        n = Notifier(os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", ""),
+                     os.environ.get("HEALTHCHECK_ORCH_URL", ""), enabled=os.environ.get("ORCH_NOTIFY") == "1")
+        return n.critical(Message(CRITICAL, m.batch_id, "-", what, False, "not checked",
+                                  "Review the orchestrator volume and staging controls now", "run-state log"))
+
+    code, status = run_locked(state_dir, m, build_deps, fatal_notify=fatal_notify)
+    print(status)
+    return code
 
 
 if __name__ == "__main__":

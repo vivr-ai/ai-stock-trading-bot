@@ -1,4 +1,4 @@
-# Initial unattended batch: scope, timing and evidence classes (Phase 3A, 30 Dec 2026)
+# Initial unattended batch: scope, timing and evidence classes (Phase 3A, updated Phase 3B1, 30 Dec 2026)
 
 **Status: PROPOSED. Not approved, not armed, not scheduled.** No final manifest hash
 exists: the batch expiry date and complete manifest still need confirmation.
@@ -78,3 +78,46 @@ Enforced by `engine.py` (`_start_gate`) and tested in `tests/orchestrator/test_l
   reconciliation fails. The 4 Dec T5 run showed this too.
 * The T5-6 acceptance wording is **unchanged**. Whether and how it should be clarified
   is a reviewer decision.
+
+## L21: FORMAL ACCEPTANCE RECORD (recorded Phase 3B1, 30 Dec 2026)
+**Status: ACCEPTED on test evidence** at staging-orchestrator commit
+`ce8649398cc12b67a165cc76aeedc6583422a30e`. At that commit the candidate bot code is
+byte-identical to d3befa1:
+* bot/ tree `c230cfa144dbde8ddf0af8163e135355af384391`;
+* main.py blob `5edaf4d08c82d5e1e9a814169dc5c4e4a717f29f`.
+
+**13 L21 tests.** All pass locally and in GitHub Actions run 52730205376.
+
+11 in `tests/test_l21_coverage.py`:
+* Lookup failure and recovery:
+  * test_l21_lookup_failure_never_sells_and_stays_uncertain
+  * test_l21_lookup_failure_alerts_critical_after_two_checks
+  * test_l21_lookup_recovers_after_failures_and_adopts_once
+  * test_l21_lookup_recovers_not_found_sells_once_more_with_the_same_id
+* Restart during UNCERTAIN:
+  * test_l21_restart_while_sell_uncertain_found_working_adopts
+  * test_l21_restart_while_sell_uncertain_found_filled_closes_once
+  * test_l21_restart_while_sell_uncertain_not_found_sells_once
+  * test_l21_restart_while_sell_uncertain_store_unreadable_fails_closed
+* Partial adoption:
+  * test_l21_partial_adoption_remainder_protected_no_over_or_under
+  * test_l21_partial_adoption_working_remainder_holds_protection_off_quantity_based
+  * test_l21_partial_adoption_final_reconciliation
+
+2 in `tests/test_l21_gap_c_direct.py`:
+* test_l21c_real_protection_places_exactly_the_uncovered_remainder_once
+* test_l21c_real_ledger_partial_adoption_fills_allocate_once_cumulative_vwap
+
+**Not L21.** These are T6-8 / T6-9 INVARIANT evidence only:
+* `tests/test_l21_coverage.py::test_sell_lost_not_found_reentry_keeps_deadline_no_replace_no_recancel_one_sell`
+* `tests/test_l21_gap_c_direct.py::test_t6_exact_live_spec_replace_reject_2_sell_lost_1_invariants`
+
+**Limitations (part of the acceptance):**
+* Simulation only, not live Alpaca evidence.
+* Fake brokers and a local throwaway PostgreSQL database.
+* Gap C(B) mirrors the exit-manager orders into an Alpaca-shaped store.
+* The three independent duplicate-protection guards are tested as an outcome, not individually.
+* `sell_drop_response` (an Alpaca-accepted sell whose reply is lost) is simulation-only and is
+  not proven live.
+
+Acceptance does not modify d3befa1 and does not authorise any release.

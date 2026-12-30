@@ -33,9 +33,10 @@ ALPACA_READS = frozenset({"verify_account", "orders", "open_orders", "position",
                           "order_by_client_id", "account_masked"})
 DB_READS = frozenset({"state", "schema_objects", "request_events", "buy_decisions_since", "journal",
                       "lease_events", "ledger", "fingerprint_ok"})
-RAILWAY_READS = frozenset({"latest_deployment", "test_variables"})
+RAILWAY_READS = frozenset({"project_token", "latest_deployment", "deployment_status", "deployment_logs",
+                           "test_variables"})
 STATE_READS = frozenset({"scenarios", "events", "batch_stopped", "may_activate", "ambiguous_activation",
-                         "outcome_of", "deferred_on", "batch_id", "manifest_sha256"})
+                         "outcome_of", "deferred_on", "batch_id", "manifest_sha256", "torn_tail"})
 MUTATION_WORDS = ("upsert", "append", "write", "report", "hc_", "flush", "send", "submit", "cancel",
                   "replace", "close", "liquidate", "delete", "post", "put", "patch", "redeploy", "restart")
 
@@ -67,14 +68,16 @@ class ReadOnlyRunState:
         self.events: List[dict] = []
         self.scenarios: Dict[str, ScenarioState] = {}
         self.batch_stopped: Optional[str] = None
+        self.torn_tail = False
         self.note = "no run-state file"
         if path and os.path.isfile(path):
             # Reuse RunState's parser on an in-memory copy; RunState itself would makedirs.
             shadow = RunState.__new__(RunState)
             shadow.path, shadow.batch_id, shadow.manifest_sha256 = path, batch_id, manifest_sha256
-            shadow.events, shadow.scenarios, shadow.batch_stopped = [], {}, None
+            shadow.events, shadow.scenarios, shadow.batch_stopped, shadow.torn_tail = [], {}, None, False
             shadow._load()                                   # read-only: opens the file for reading
             self.events, self.scenarios, self.batch_stopped = shadow.events, shadow.scenarios, shadow.batch_stopped
+            self.torn_tail = shadow.torn_tail
             self.note = f"read {len(self.events)} events (unchanged)"
 
     may_activate = RunState.may_activate
@@ -190,6 +193,15 @@ def dry_run(manifest_text: str, approved_sha256: Optional[str], env: Dict[str, s
                             "outcomes": {k: v.outcome for k, v in st.scenarios.items()}}
         if st.batch_stopped:
             B.append(f"batch already stopped: {st.batch_stopped}")
+        from .engine import TERMINAL_OUTCOMES
+        incomplete = sorted(k for k, v in st.scenarios.items()
+                            if v.activation_attempted and v.outcome not in TERMINAL_OUTCOMES)
+        rep["run_state"]["incomplete_activations"] = incomplete
+        if incomplete:
+            B.append(f"R4: activated scenario(s) without terminal outcome {incomplete} - a live run would "
+                     "halt CRITICAL; human review required")
+        if st.torn_tail:
+            B.append("R4: run-state file ends with a torn record - human review required")
     except RunStateError as exc:
         st = None
         rep["run_state"] = {"error": str(exc)}

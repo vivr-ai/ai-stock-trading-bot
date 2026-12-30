@@ -242,7 +242,9 @@ def test_ambiguous_activation_is_never_retried_and_survives_restart(tmp_path, st
     assert "ambiguous" in eng.run_today()
     assert len(w.writes) == 1
     eng2, _ = _engine(tmp_path, w, m)                 # orchestrator restarts
-    assert eng2.run_today().startswith("batch stopped earlier") and len(w.writes) == 1
+    with pytest.raises(E.IncompleteActivationHalt):    # R4: CRITICAL halt, not a quiet status
+        eng2.run_today()
+    assert len(w.writes) == 1
 
 
 def test_crash_after_intent_before_result_is_ambiguous_on_resume(tmp_path, stub_verify):
@@ -252,7 +254,9 @@ def test_crash_after_intent_before_result_is_ambiguous_on_resume(tmp_path, stub_
     st.append("preflight_ok", scenario_id="L24", session_date="2027-01-04")
     st.append("activation_intent", scenario_id="L24", request="x", faults="")
     eng, _ = _engine(tmp_path, w, m)
-    assert eng.run_today() == "stopped: ambiguous activation" and w.writes == []
+    with pytest.raises(E.IncompleteActivationHalt):    # R4: halts before any scheduling decision
+        eng.run_today()
+    assert w.writes == []
 
 
 def test_t4_is_refused_unattended(tmp_path, stub_verify):

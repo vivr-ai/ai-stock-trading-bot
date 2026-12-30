@@ -1,74 +1,129 @@
-# Security and permissions assessment (corrected in Phase 3A, 30 Dec 2026)
+# Security and permissions assessment (updated Phase 3B1, 30 Dec 2026)
 
-Each control is labelled **platform** (enforced by Railway, Alpaca or Postgres),
-**application** (enforced only by this orchestrator's code and CI), or **none**
-(residual risk). Nothing here is claimed as platform-enforced least privilege.
+Each control is labelled:
+* **platform**: enforced by Railway, Alpaca or PostgreSQL;
+* **application**: enforced only by this orchestrator's code;
+* **test**: enforced by CI;
+* **operational**: a human procedure;
+* **none**: residual risk.
 
-> **A separate security decision is required before any credential or
-> infrastructure is provisioned.** No token, role, service, volume, check or
-> notification channel exists yet.
+Nothing here is claimed as platform-enforced least privilege unless it says platform.
+
+> **A separate security decision is required before any credential or infrastructure is
+> provisioned.** No token, role, service, volume, check, OAuth app or notification channel exists.
+> See RISK_REGISTER.md for the full register and the Phase 3B2 gate.
 
 ## Railway project token (proposed, not created)
 
-Source: Railway documentation (Public API token types; "Using project tokens";
-`railway logs`; RailQL observability). Not yet verified with a real token.
+Documented, and checked again in Phase 3B1:
+* **Platform.** Scoped to one environment of one project (staging `19062fd5-…`, env
+  `9e38c5ee-…`); it cannot reach production or other projects.
+* **Platform, can.** Read build and deployment logs, and deploy or redeploy, in the staging
+  environment (docs: `cli/deploying`, "Using project tokens").
+* **Cannot.** Run RailQL observability queries (these need an account or workspace token).
+* **Can (per a Railway guide).** "Access all the environment variables associated with a
+  specific project and environment". That means reading every service's variables in staging,
+  **including secrets**: the bot's full-access N70Z Alpaca paper keys, the staging DB password
+  and the staging Telegram token.
+* **No narrower scope is documented.** There is no per-service, per-variable, read-only, IP or
+  expiry restriction.
 
-| What the staging project token can do | Control |
-|---|---|
-| Reach only one environment of one project (staging `19062fd5-…`, env `9e38c5ee-…`); not production, not other projects | **platform** |
-| Run RailQL observability queries | **cannot** (platform: needs an account/workspace token) |
-| **Read build and deployment logs** (`railway logs` / `deploymentLogs`) | **can** — platform-permitted |
-| **Deploy and redeploy services** in the staging environment | **can** — platform-permitted |
-| **Read and write variables of every service in that environment, including secrets** (the bot, the staging database service if it lives there, and the orchestrator itself) | **can** — platform-permitted |
-| Be limited to one service, to three variables, or to read-only | **not available** (no such scope found in the docs) |
+**R1: variable WRITE permission is unresolved.**
+* `cli/deploying.md` says project tokens "can only perform deployment-related actions".
+* The CLI and GitHub-Actions guides describe project tokens as covering project-level actions
+  and variables.
+* Railway's public CLI source (v5.90.6) sends `railway variable set` as the same
+  `variableCollectionUpsert` mutation with a `Project-Access-Token` header and does not block
+  project tokens. This shows intent, not server permission.
+* Not proven until an approved, attended, idempotent probe is run (RISK_REGISTER.md, gate 4).
 
-Correction to Phase 2: the Phase 2 note said the token "cannot run log queries".
-That is true only of RailQL observability queries; **deployment logs are readable
-with a project token**.
+Application safeguards. None of these is a Railway permission boundary:
+* Writes are refused unless the key set is exactly the three test variables with
+  pattern-checked values, and the target is the staging project id. The production project id
+  is refused.
+* Variable reads keep only the three test names. The full map, secrets included, is discarded in
+  memory and never logged.
+* There are no redeploy, restart, delete or `replace=true` calls. The mutation always sends
+  `replace: false`, and default deploy behaviour is kept (no `skipDeploys`), because activation
+  needs the bot restart.
+* `--dry-run` exposes only allowlisted reads: projectToken, deployments, deployment,
+  deploymentLogs, variables.
+* Error classification (R8) never treats an unanswered or 200-with-errors mutation as failed.
+  It never retries, and always reads back.
 
-Application-level safeguards (not Railway permission boundaries):
-* `railway_api.py` refuses writes unless the key set is exactly the three test
-  variables with pattern-checked values, and the target is the staging project id.
-* Variable reads return only the three test names. The full variable map,
-  including secrets, does arrive in memory and is discarded; it is never logged.
-* The module contains no redeploy, restart or delete calls. `--dry-run` wraps the
-  adapter in an allowlist proxy that exposes only `latest_deployment` and
-  `test_variables`.
-* The production project id is refused by the CLI.
+**Residual (none):** a bug, a code change or a leaked token could change any staging variable,
+redeploy any staging service, or read the staging secrets. The mitigations are review, the
+pinned commit, CI and token rotation after the batch; none of them is a platform permission.
 
-**Residual risk (none):** a code change, a bug, or a leaked token could change any
-staging variable or redeploy any staging service. Mitigations are review, the pinned
-commit, CI and tests, not platform permissions.
+## Alpaca credentials
 
-## Alpaca paper keys
+* The **Trading API paper keys** (account `*****N70Z`) **are not read-only**. No permission
+  setting is documented for them; they can place, replace and cancel orders.
+* Read-only / custom key permissions exist only in Alpaca's **Broker API** credential management.
+  They are not available to this account type.
+* **Preferred future design: read-only OAuth (UNVERIFIED end to end).** Alpaca documents that
+  omitting `scope` assumes read-only access, that `env=paper` limits the grant to a paper
+  account, and that `trading` is the scope for placing, cancelling or modifying orders. This
+  would be a broker-enforced read-only credential. It requires:
+  * registering an Alpaca Connect app (documented with an application-review step);
+  * a whitelisted redirect URI;
+  * a one-time authorisation by Vivek;
+  * a server-side code exchange with the client secret.
 
-* The staging paper keys (account `*****N70Z`) **do not have read-only permissions**.
-  Alpaca offers no read-only API key scope; the keys can place, replace and cancel
-  orders on the paper account.
-* GET-only behaviour is enforced **in orchestrator code and CI only** (application):
-  one HTTP function with `method="GET"`, paper base URL pinned, `/v2/` paths only;
-  a CI static test fails if write verbs or order-function names appear; the N70Z
-  account guard runs before any other read.
-* It is **not** enforced by the credentials and **not** by a network egress
-  restriction (Railway has no egress filter here).
-* Alpaca OAuth scopes as a narrower route: not investigated, not claimed.
+  Not documented: token expiry, refresh, revocation, the exact set of read-only endpoints, and
+  that a trading call without the scope is refused. None of it is tested, and no order may be
+  placed to test it.
+* Today, GET-only behaviour is enforced **in orchestrator code and CI only**:
+  * one HTTP function, `method="GET"`;
+  * the paper base URL pinned;
+  * `/v2/` paths only;
+  * the N70Z guard first;
+  * a static CI test.
 
-## Database
+  It is not enforced by the credentials, and not by a network egress restriction (none is
+  documented for Railway).
+* **Residual even with OAuth.** The staging bot's full-access keys stay in the staging
+  environment, where the Railway project token can read them (above). OAuth removes the
+  orchestrator's own ability to trade; it does not remove that exposure.
 
-* Proposed `orchestrator_ro` role (SELECT on named tables,
-  `default_transaction_read_only`, timeouts) in `sql/proposed_roles.sql`: **not
-  applied**. It would be a platform control once created.
-* Application: read-only session settings and a SELECT/WITH-only guard on every query.
-* No orchestrator tables are needed: run state lives on the orchestrator's volume.
+## Database (proposed `orchestrator_ro`, not created)
+
+* **Platform (once created):**
+  * `sql/proposed_roles.sql` grants CONNECT, USAGE on public, and SELECT on exactly the 11
+    tables `db_ro.py` reads;
+  * no write privileges, memberships, sequences or elevated attributes;
+  * an expiring login; connection limit 3.
+* **Session (not a boundary):** `default_transaction_read_only`, timeouts and the search_path
+  pin.
+* **Application:** the SELECT/WITH-only guard in `db_ro.py`.
+* **Test:** `tests/orchestrator/test_db_role_pg.py` applies the role to the bot's real schema on a
+  throwaway local PostgreSQL 16 cluster. It shows that every reader query works and that writes
+  and CREATE are refused by privilege even with read-only mode switched off.
+  `sql/verify_orchestrator_ro.sql` is the read-only check for the real staging DB (not run).
+* **Decisions recorded in the SQL file** (DB-wide, not applied): PUBLIC CREATE on public before
+  PG15; PUBLIC TEMPORARY; PUBLIC EXECUTE and SECURITY DEFINER functions; RLS.
+
+## Process safety
+
+* **R5 lock.**
+  * Platform: Railway documents that replicas cannot be used with volumes, and that it
+    prevents multiple deployments from being active and mounted at once.
+  * Application: `lock.py` takes an exclusive flock on the volume before any state is read, held
+    for the whole run, which covers every process inside the container. The kernel releases it
+    on crash.
+  * Test: real multi-process tests.
+* **R4 recovery gate (application).** An activated scenario with no terminal outcome halts the
+  process with CRITICAL before any scheduling decision. It makes no writes and no external
+  calls. A notification that was not delivered is reported as not delivered, and the process
+  exits non-zero.
 
 ## Notifications
 
-* The Telegram bot token is never logged or included in message text (tested).
-* Healthchecks `/fail` is the fallback channel. Nothing is configured; `ORCH_NOTIFY` is off.
-* `--dry-run` never constructs a notifier; every notifier attribute is refused.
+* The Telegram token is never logged or included in message text (tested). Healthchecks `/fail`
+  is the second channel.
+* Nothing is configured; `ORCH_NOTIFY` is off. `--dry-run` never constructs a notifier.
 
 ## Bot candidate
 
-* d3befa1 is unchanged: the git tree of `bot/` and the blob of `main.py` are identical to
-  d3befa1. The branch adds only `orchestrator/`, `tests/orchestrator/`, L21/Gap C tests and
-  `.github/workflows/tests.yml`.
+* d3befa1 is unchanged: the bot/ tree and main.py are identical to d3befa1, and this is checked
+  in the reports.

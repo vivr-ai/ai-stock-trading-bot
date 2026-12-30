@@ -83,6 +83,18 @@ class Notifier:
             return "queued"
         return self._deliver(msg)
 
+    def critical(self, msg: Message) -> dict:
+        """CRITICAL on both channels. Returns what was ACTUALLY delivered; disabled or
+        unconfigured channels count as not delivered."""
+        self.sent.append(msg)
+        if not self.enabled:
+            logger.critical("NOTIFY (disabled - NOT delivered) CRITICAL %s/%s: %s", msg.batch_id, msg.scenario_id,
+                            msg.what)
+            return {"telegram": False, "healthchecks": False}
+        tg = self._telegram(msg.text())
+        hc = self.hc_fail(f"{msg.scenario_id}: {msg.what}")
+        return {"telegram": tg, "healthchecks": hc}
+
     def flush_queue(self) -> int:
         if not self._waking():
             return 0

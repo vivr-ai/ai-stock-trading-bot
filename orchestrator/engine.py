@@ -25,7 +25,8 @@ from .alpaca_ro import AccountGuardError, AlpacaReadError
 from .db_ro import SCHEMA_OBJECTS, DbReadError, copied_count
 from .manifest import Manifest, ScenarioRun
 from .notify import ACTION_REQUIRED, CRITICAL, Message
-from .railway_api import CLEARED, AmbiguousWrite, RailwayError, activation_values, is_cleared
+from .railway_api import (CLEARED, AmbiguousWrite, RailwayError, RailwayRejected, RefusedLocally,
+                          activation_values, is_cleared)
 from .runstate import RunState
 from .specs import CLOSED_BY_MIN, ENTRY_BY_MIN, EXIT_START_MIN, SPECS
 from .verify import (FAIL, INCONCLUSIVE, PASS, BrokerData, broker_results, journal_results, ledger_results,
@@ -54,6 +55,24 @@ class Deps:
     sleep: Callable[[float], None] = lambda s: None
     evidence_sink: Callable[[dict], None] = lambda ev: None
     production_ok: Callable[[], Optional[bool]] = lambda: None   # checked by the Claude reporter; hook only
+    lock: Optional[object] = None    # orchestrator.lock.ProcessLock; the CLI always supplies one (R5)
+
+
+TERMINAL_OUTCOMES = frozenset({PASS, FAIL, INCONCLUSIVE, "NOT_RUN"})
+
+
+class IncompleteActivationHalt(RuntimeError):
+    """R4: a scenario was activated and has no terminal outcome. The process must stop and a
+    human must review. Carries whether the CRITICAL notification was actually delivered."""
+
+    def __init__(self, scenarios, delivered: dict, recorded: bool):
+        self.scenarios, self.delivered, self.recorded = list(scenarios), dict(delivered), recorded
+        super().__init__(f"incomplete activated scenario(s) {self.scenarios}; human review required "
+                         f"(notification delivered: {self.delivered}; recorded: {recorded})")
+
+
+class LockNotHeld(RuntimeError):
+    pass
 
 
 class StopBatch(Exception):
@@ -68,7 +87,11 @@ class Engine:
 
     # ---- entry point -------------------------------------------------------------
     def run_today(self) -> str:
-        """Called by the cron run. Returns a short status string."""
+        """Called by the cron run. Returns a short status string.
+        Raises IncompleteActivationHalt (R4) before ANY scheduling decision if durable state
+        shows an activated scenario without a terminal outcome."""
+        self._require_lock()
+        self.recovery_gate()
         st, now = self.x.state, self.x.now()
         if st.batch_stopped:
             return f"batch stopped earlier: {st.batch_stopped}"
@@ -125,6 +148,54 @@ class Engine:
             prev = run
         self.x.notifier.hc_ping("batch idle/complete")
         return "batch complete" if all(st.outcome_of(r.scenario_id) == PASS for r in self.m.scenarios) else "idle"
+
+    # ---- R5 / R4 -----------------------------------------------------------------------
+    def _require_lock(self) -> None:
+        lk = self.x.lock
+        if lk is not None and not getattr(lk, "held", False):
+            raise LockNotHeld("the orchestrator process lock is not held; refusing to run")
+
+    def incomplete_activations(self) -> List[str]:
+        return sorted(s.scenario_id for s in self.x.state.scenarios.values()
+                      if s.activation_attempted and s.outcome not in TERMINAL_OUTCOMES)
+
+    def recovery_gate(self) -> None:
+        """R4. Runs before scheduling, preflight or any new scenario. Makes NO Railway or broker
+        call, writes no variable, never marks an outcome, never defers, never waits."""
+        bad = self.incomplete_activations()
+        if getattr(self.x.state, "torn_tail", False):
+            bad.append("<run-state file ends with a torn record>")   # a crash mid-write: review it
+        if not bad:
+            return
+        detail = {sid: {"stage": self.x.state.scenarios[sid].stage,
+                        "activation_result": self.x.state.scenarios[sid].activation_result}
+                  for sid in bad if sid in self.x.state.scenarios}
+        recorded = True
+        try:
+            self.x.state.append("recovery_halt", scenarios=bad, detail=detail,
+                                note="activated scenario without terminal outcome; human review required")
+        except Exception as exc:  # noqa: BLE001 - halting matters more than recording
+            recorded = False
+            logger.critical("could not record recovery_halt: %s", type(exc).__name__)
+        delivered = {"telegram": False, "healthchecks": False}
+        n = self.x.notifier
+        msg = Message(severity=CRITICAL, batch_id=self.m.batch_id, scenario_id=",".join(bad),
+                      what=f"orchestrator restarted with activated scenario(s) {bad} not finished "
+                           f"(stages {detail}); test controls may still be armed",
+                      safely_stopped=False, broker_state="not checked (recovery gate makes no external calls)",
+                      action_required="Check the position and orders in Alpaca and the staging test "
+                                      "variables now; follow the operator recovery instructions",
+                      evidence_ref=f"run-state log for {self.m.batch_id}")
+        try:
+            if hasattr(n, "critical"):
+                delivered = dict(n.critical(msg))
+            else:                                           # minimal notifier interface
+                delivered["telegram"] = n.report(msg) == "sent"
+                delivered["healthchecks"] = bool(n.hc_fail(f"recovery halt {bad}"))
+        except Exception as exc:  # noqa: BLE001 - a missing/failed adapter is NOT a notification
+            logger.critical("CRITICAL notification failed: %s", type(exc).__name__)
+        logger.critical("RECOVERY HALT: %s (delivered %s)", bad, delivered)
+        raise IncompleteActivationHalt(bad, delivered, recorded)
 
     # ---- start gate (Phase 3A, L24 preflight deadline) ----------------------------------
     def _activations_on(self, today: date) -> int:
@@ -249,18 +320,31 @@ class Engine:
         if not st.may_activate(sid):
             raise StopBatch(CRITICAL, sid, "activation already attempted for this scenario; refusing a second",
                             False, self._broker_line())
+        if hasattr(st, "unchanged_on_disk") and not st.unchanged_on_disk():
+            raise StopBatch(CRITICAL, sid, "run-state file changed underneath this process (another writer?); "
+                                           "refusing to activate", True, self._broker_line())
         values = activation_values(request, faults)
         st.append("activation_intent", scenario_id=sid, request=request, faults=faults)
+        reason = ""
         try:
             self.x.railway.upsert_test_variables(values)
             result = "applied"
-        except AmbiguousWrite:
-            result = self._read_back(values)
+        except AmbiguousWrite as exc:
+            # Applied only if the read-back shows exactly our values; anything else (incl. a
+            # cleared read-back, which may be stale) stays ambiguous. Never retried.
+            result, reason = ("applied" if self._read_back(values) == "applied" else "ambiguous"), str(exc)
+        except RefusedLocally as exc:
+            result, reason = "not_applied", f"refused locally (nothing sent): {exc}"
+        except RailwayRejected as exc:
+            # Definite API rejection - confirmed by read-back, else treated as ambiguous.
+            rb = self._read_back(values)
+            result = "not_applied" if rb == "not_applied" else "ambiguous"
+            reason = f"rejected by API: {exc}; read-back {rb}"
         except RailwayError as exc:
-            result = "not_applied"
-            logger.warning("activation refused: %s", exc)
-        st.append("activation_result", scenario_id=sid, result=result)
+            result, reason = "ambiguous", f"unclassified error: {exc}"
+        st.append("activation_result", scenario_id=sid, result=result, reason=reason[:300])
         if result == "not_applied":
+            st.append("outcome", scenario_id=sid, outcome="NOT_RUN", reason="activation definitely not applied")
             raise StopBatch(ACTION_REQUIRED, sid, "activation was not applied; nothing is running", True,
                             self._broker_line())
         if result == "ambiguous":
@@ -389,10 +473,10 @@ class Engine:
         st.append("cleanup_intent", scenario_id=sid)
         try:
             self.x.railway.upsert_test_variables(dict(CLEARED))
-        except AmbiguousWrite:
+        except (AmbiguousWrite, RailwayRejected) as exc:
             if self._read_back(dict(CLEARED)) != "applied":
-                raise StopBatch(CRITICAL, sid, "cleanup outcome ambiguous (controls may still be set)", True,
-                                self._broker_line())
+                raise StopBatch(CRITICAL, sid, f"cleanup outcome not confirmed (controls may still be set): {exc}",
+                                True, self._broker_line())
         except RailwayError as exc:
             raise StopBatch(CRITICAL, sid, f"cleanup refused: {exc}", True, self._broker_line())
         self._await_new_deployment(sid, {"deployment": before.get("deployment") if before else None,

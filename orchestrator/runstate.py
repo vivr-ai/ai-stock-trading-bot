@@ -52,6 +52,7 @@ class RunState:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         self.events: List[dict] = []
+        self.torn_tail = False                 # True if the file ended with an incomplete line
         self.scenarios: Dict[str, ScenarioState] = {}
         self.batch_stopped: Optional[str] = None
         self._load()
@@ -70,10 +71,20 @@ class RunState:
             try:
                 ev = json.loads(line)
             except json.JSONDecodeError as exc:
-                # A torn final line (crash mid-write) is tolerated only at the very end.
-                if n != last:
+                # A torn line (crash mid-write) is tolerated at the very end, or in the middle
+                # ONLY when the next record was written by append() as an acknowledged repair.
+                if n == last:
+                    self.torn_tail = True
+                    break
+                nxt = next((l for l in lines[n + 1:] if l.strip()), "")
+                try:
+                    ok = bool(json.loads(nxt).get("after_torn_record"))
+                except ValueError:
+                    ok = False
+                if not ok:
                     raise RunStateError(f"corrupt run-state log at line {n + 1}") from exc
-                break
+                self.torn_tail = True          # stays visible to the R4 gate on every load
+                continue
             if ev.get("batch_id") != self.batch_id or ev.get("manifest") != self.manifest_sha256:
                 raise RunStateError("run-state log belongs to a different batch/manifest; refusing")
             self._apply(ev)
@@ -83,8 +94,16 @@ class RunState:
         ev = {"t": self._clock().isoformat(), "batch_id": self.batch_id, "manifest": self.manifest_sha256,
               "kind": kind, **data}
         line = json.dumps(ev, sort_keys=True, default=str)
+        lead = ""
+        if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
+            with open(self.path, "rb") as rf:
+                rf.seek(-1, os.SEEK_END)
+                if rf.read(1) != b"\n":
+                    lead = "\n"               # never glue a new event onto a torn line
+                    ev["after_torn_record"] = True
+                    line = json.dumps(ev, sort_keys=True, default=str)
         with open(self.path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+            f.write(lead + line + "\n")
             f.flush()
             os.fsync(f.fileno())
         self._apply(ev)
@@ -132,6 +151,26 @@ class RunState:
     def ambiguous_activation(self, sid: str) -> bool:
         s = self.scenarios.get(sid)
         return bool(s and s.activation_attempted and s.activation_result is None)
+
+    def disk_event_count(self) -> int:
+        """Complete, parseable events currently in the file (a torn last line is not counted)."""
+        if not os.path.exists(self.path):
+            return 0
+        n = 0
+        with open(self.path, encoding="utf-8") as f:
+            for line in f.read().split("\n"):
+                if not line.strip():
+                    continue
+                try:
+                    json.loads(line)
+                    n += 1
+                except ValueError:
+                    pass
+        return n
+
+    def unchanged_on_disk(self) -> bool:
+        """False if anything else has written to the run-state file since this process read it."""
+        return self.disk_event_count() == len(self.events)
 
     def deferred_on(self, sid: str, session_date: str) -> bool:
         s = self.scenarios.get(sid)

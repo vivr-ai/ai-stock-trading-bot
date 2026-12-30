@@ -1,4 +1,4 @@
-# Staging test orchestrator (Phase 3A — NOT DEPLOYED)
+# Staging test orchestrator (Phase 3B1 — NOT DEPLOYED)
 
 Runs approved staging scenarios (initial batch: T6, then L24; T4 excluded, T5 deferred) against the **staging** bot
 (`trading-bot-staging`, pinned d3befa1) one at a time, unattended, and produces
@@ -19,7 +19,8 @@ boundary; see SECURITY.md). Batch scope, timing and evidence classes: BATCH_AND_
 | `run` command | Refuses unless `ORCH_LIVE=1` (never set) |
 | `run --dry-run` | **Implemented**: read-only report; ignores ORCH_LIVE; allowlist proxies make writes unreachable |
 | Batch manifest | **No final hash.** `manifests/example_batch.json` is an example (placeholder expiry) |
-| Railway GraphQL operation names | To be confirmed in Phase 3 against the API |
+| Railway GraphQL operations | Validated offline against Railway's public CLI schema (6/6 valid); not yet exercised live. Project-token write permission unresolved (R1) |
+| Risk register and next gate | RISK_REGISTER.md |
 
 ## Modules
 
@@ -36,11 +37,15 @@ boundary; see SECURITY.md). Batch scope, timing and evidence classes: BATCH_AND_
 | `notify.py` | CRITICAL immediate; ACTION REQUIRED queued to 07:00–21:00 Brisbane; PASS silent; Healthchecks `/start`, ping, `/fail` |
 | `evidence.py` | JSON evidence per scenario on the volume plus chunked `ORCH_EVIDENCE` log lines |
 | `nyse.py` | Eligible sessions (2026–27 holidays, early closes), slots, bot cycle times |
+| `lock.py` | R5: exclusive flock on the volume, taken before any state is read and held for the whole run; released by the kernel on crash |
+| `runner.py` | The only safe run order: lock → read state → build adapters → recovery gate → run; exit codes 0/3/4/5/6 |
 | `dryrun.py` | Read-only dry run: manifest/hash, config names, schedule, plan, run state, guards and preflight through allowlist proxies |
 
 ## Rules the engine enforces
 
 * Slot k of a session is used only by that session's k-th scenario (10:15, 13:15 ET). Preflight must start within 60 s of slot − 10 min; activation within 60 s of the slot. A later scenario needs the previous one PASS with cleanup verified before its preflight start, else it is deferred to the next session.
+* R4: before any scheduling, an activated scenario without a terminal outcome (or a torn run-state record) halts the process with CRITICAL. No writes, no external calls, exit 4. A human must review.
+* R8: Railway errors are classified per Railway's documented semantics. An unanswered or 200-with-errors mutation is ambiguous, never "failed"; nothing is retried; read-back is required.
 * One activation per scenario, ever. An intent without a recorded result (crash) is AMBIGUOUS → CRITICAL, never retried.
 * No variable write (= redeploy) while a position or working exit order exists.
 * The next scenario starts only after PASS and verified cleanup. FAIL, INCONCLUSIVE, NOT_RUN or CRITICAL stops the batch for good.
