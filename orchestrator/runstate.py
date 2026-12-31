@@ -87,6 +87,7 @@ class RunState:
         self.scenarios: Dict[str, ScenarioState] = {}
         self.batch_stopped: Optional[str] = None
         self.implied_stop: Optional[dict] = None   # first implied-stop event (F9/F9b), if any
+        self.closure_recorded = False          # Stage 4: any batch_closed (valid or not) ends scheduling
         self._load()
 
     # ---- file access (path or validated dir_fd) -------------------------------------------
@@ -174,6 +175,9 @@ class RunState:
         if k == "batch_stopped":
             self.batch_stopped = ev.get("reason")
             return
+        if k == "batch_closed":
+            self.closure_recorded = True
+            return
         if sid is None:
             return
         s = self._sc(sid)
@@ -210,6 +214,8 @@ class RunState:
         if self.implied_stop:
             return (f"implied stop: {self.implied_stop['kind']} recorded for "
                     f"{self.implied_stop['scenario_id'] or '-'} (batch_stopped was never written)")
+        if self.closure_recorded:
+            return "an administrative closure is recorded (no scenario may run again in this batch)"
         return None
 
     def may_activate(self, sid: str) -> bool:

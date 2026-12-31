@@ -8,10 +8,13 @@
   3. build adapters (only now, and only if the lock is held);
   4. engine.run_today(), which starts with the R4 recovery gate.
 
-Exit codes (used by __main__):
-  0 ok / idle / batch complete    3 refused (configuration)     5 lock held by another process
+Exit codes (used by __main__; plan rev. 4 §6.2, operator decision D6):
+  0 ok / idle / batch complete, and a VALIDLY CLOSED batch (D6: closed = 0)
+  3 refused (configuration)       5 lock held by another process (nothing read, no ping)
   4 R4 recovery halt (CRITICAL; human review required)            6 run state unreadable / lock error
   7 storage validation failed (CRITICAL; nothing read, written or called)
+  8 batch stopped and not closed (a recorded or implied stop; the cadence applies; human action
+    required)
 """
 from __future__ import annotations
 
@@ -29,6 +32,8 @@ from .volume import StorageError, ValidatedStorage
 logger = logging.getLogger(__name__)
 
 EXIT_OK, EXIT_REFUSED, EXIT_RECOVERY_HALT, EXIT_LOCK_HELD, EXIT_STATE, EXIT_STORAGE = 0, 3, 4, 5, 6, 7
+EXIT_STOPPED = 8
+EXIT_CLOSED = EXIT_OK          # D6: a validly closed batch exits 0
 
 
 def storage_failure(exc: StorageError, emergency_notify: Optional[Callable[[str], dict]]) -> Tuple[int, str]:
@@ -93,7 +98,13 @@ def _run_with_storage(storage: ValidatedStorage, m: Manifest, build_deps, fatal_
         if deps.lock is not lock:
             return EXIT_REFUSED, "REFUSED: engine dependencies must carry the held process lock"
         try:
-            return EXIT_OK, Engine(m, deps).run_today()
+            eng = Engine(m, deps)
+            status = eng.run_today()
+            if eng.exit_kind == "closed":
+                return EXIT_CLOSED, status
+            if state.stopped_reason:
+                return EXIT_STOPPED, status
+            return EXIT_OK, status
         except IncompleteActivationHalt as exc:
             banner = ("FATAL CRITICAL - ORCHESTRATOR RECOVERY HALT\n"
                       f"  {exc}\n"

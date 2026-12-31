@@ -40,7 +40,8 @@ from .alpaca_ro import AccountGuardError, AlpacaReadError, count_orders
 from .db_ro import SCHEMA_OBJECTS, DbReadError, copied_count
 from .manifest import Manifest, ScenarioRun
 from .notify import ACTION_REQUIRED, CRITICAL, Message
-from .outbox import Condition, JsonlJournal, Outbox, condition_for_event, deliver, message_dict
+from .outbox import (Condition, JsonlJournal, Outbox, closure_problems, condition_for_event, deliver,
+                     derive_conditions, last_closure_index, message_dict)
 from .railway_api import (CLEARED, AmbiguousWrite, RailwayError, RailwayRejected, RefusedLocally,
                           activation_values, is_cleared, well_formed)
 from .runstate import RunState
@@ -103,6 +104,7 @@ class Engine:
         self.m, self.x, self.symbol = manifest, deps, symbol
         self.invocation_id = uuid.uuid4().hex[:12]
         self._outbox: Optional[Outbox] = None
+        self.exit_kind = "ok"            # Stage 4: "ok" | "closed" (valid administrative closure)
 
     # ---- Stage 2: notification outbox (separate journal; never touches the run state) ------
     def _ob(self) -> Outbox:
@@ -130,13 +132,21 @@ class Engine:
     def _make_msg(d: dict) -> Message:
         return Message(**{k: d[k] for k in Message.__dataclass_fields__})
 
+    def _session_day(self) -> Optional[str]:
+        today = self.x.now().astimezone(nyse.ET).date()
+        return str(today) if nyse.eligible(today) else None
+
     def _outbox_cycle(self) -> None:
-        """Every invocation: recreate missing initial intents, then retry failed/unknown deliveries.
+        """Every invocation (precedence step 5): recreate missing initial intents, retry
+        failed/unknown deliveries, then apply the cadence to every open condition (Stage 4: CRITICAL
+        repeats every invocation; ACTION_REQUIRED/A one silent reminder per NYSE session day).
         A notification-journal failure is logged and never blocks the safety flow."""
         try:
             ob = self._ob()
             ob.reconcile(self.x.state.events, self._render)
             ob.deliver_pending(self.x.notifier, self._make_msg)
+            ob.apply_cadence(derive_conditions(self.m.batch_id, self.x.state.events), self.x.notifier,
+                             self._make_msg, self._render, self._session_day())
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.critical("notification outbox unavailable (%s); alerts this run are NOT journalled",
                             type(exc).__name__)
@@ -151,8 +161,13 @@ class Engine:
             c.severity = msg.severity                # = the severity just persisted (immutable from here)
             if not ob.has_intent(f"{c.condition_id}:initial"):
                 purpose = "initial"
-            elif c.repeats_each_invocation:
+            elif c.severity == CRITICAL:
                 purpose = f"repeat:{self.invocation_id}"
+                nid, init_nid = f"{c.condition_id}:{purpose}", f"{c.condition_id}:initial"
+                if ob.has_intent(nid) or ob.intents()[init_nid][0].get("invocation_id") == self.invocation_id:
+                    # already alerted for this condition in THIS invocation: at most one alert per run
+                    latest = ob._latest_status(ob.records())
+                    return dict(latest.get(nid, latest[init_nid])["channels"])
             else:
                 return ob.deliver_pending(self.x.notifier, self._make_msg).get(f"{c.condition_id}:initial", {})
             return ob.send(c, purpose, message_dict(msg), self.x.notifier, self._make_msg)
@@ -168,10 +183,13 @@ class Engine:
         Raises IncompleteActivationHalt (R4) before ANY scheduling decision if durable state
         shows an activated scenario without a terminal outcome."""
         self._require_lock()
-        self._outbox_cycle()
-        self.recovery_gate()
+        closed = self._closure_step()          # precedence step 4 (plan rev. 4 §6.2)
+        if closed is not None:
+            return closed
+        self._outbox_cycle()                   # step 5 (and the cadence for every open condition)
+        self.recovery_gate()                   # step 6: R4, exit 4
         st, now = self.x.state, self.x.now()
-        if st.stopped_reason:
+        if st.stopped_reason:                  # step 7: no scenario, preflight or mutation; exit 8
             return f"batch stopped earlier: {st.stopped_reason}"
         if now >= self.m.batch_expiry_utc:
             self._admin_stop("batch expired")
@@ -226,6 +244,40 @@ class Engine:
             prev = run
         self.x.notifier.hc_ping("batch idle/complete")
         return "batch complete" if all(st.outcome_of(r.scenario_id) == PASS for r in self.m.scenarios) else "idle"
+
+    # ---- Stage 4: administrative closure (plan rev. 4 §6.1, §6.2 step 4) ----------------------
+    def _closure_step(self) -> Optional[str]:
+        """Valid closure: terminal. Nothing is written to the run state; only deliveries for
+        conditions NOT closed by it are served (journal only). Invalid closure: recorded once as a
+        closure_invalid event (its own CRITICAL condition) and the run continues; it closes nothing."""
+        st = self.x.state
+        problems = closure_problems(self.m.batch_id, st.events, getattr(st, "torn_tail", False), self.m.sha256,
+                                    self.incomplete_activations())
+        if problems is None:
+            return None
+        idx = last_closure_index(st.events)
+        closure = st.events[idx]
+        if not problems:
+            self.exit_kind = "closed"
+            try:
+                self._ob().deliver_pending(self.x.notifier, self._make_msg,
+                                           exclude=closure.get("closed_conditions") or [])
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                logger.critical("notification outbox unavailable (%s)", type(exc).__name__)
+            return (f"batch closed administratively at {closure.get('closed_at')} "
+                    "(OPERATOR-ATTESTED, not independently verified); nothing further is done")
+        cid = closure.get("event_id")
+        if any(e.get("kind") == "closure_invalid" and e.get("closure_event_id") == cid for e in st.events[idx:]):
+            return None                         # already recorded; the cadence repeats its alert
+        ev = st.append("closure_invalid", closure_event_id=cid, problems=problems)
+        self._alert(ev, Message(severity=CRITICAL, batch_id=self.m.batch_id, scenario_id="-",
+                                what=f"administrative closure record is invalid: {'; '.join(problems)}; "
+                                     "the batch is NOT closed and every open condition stays open",
+                                safely_stopped=False, broker_state="not checked (no broker call at this step)",
+                                action_required="Review the run state and re-run close-batch if the batch "
+                                                "should be closed; follow the operator recovery guide",
+                                evidence_ref=f"run-state log for {self.m.batch_id}"))
+        return None
 
     # ---- R5 / R4 -----------------------------------------------------------------------
     def _require_lock(self) -> None:

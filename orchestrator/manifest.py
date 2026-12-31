@@ -78,7 +78,11 @@ def canonical(d: dict) -> str:
     return json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
-def load(text: str, approved_sha256: Optional[str] = None, now: Optional[datetime] = None) -> Manifest:
+def load(text: str, approved_sha256: Optional[str] = None, now: Optional[datetime] = None,
+         allow_expired: bool = False) -> Manifest:
+    """allow_expired (Stage 4): used ONLY by the cron run and the administrative commands, so an
+    open CRITICAL keeps repeating, and a batch can be closed, after its expiry. The engine refuses
+    to schedule anything at or after expiry (it records an administrative stop instead)."""
     try:
         d = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -87,7 +91,7 @@ def load(text: str, approved_sha256: Optional[str] = None, now: Optional[datetim
     m = _build(d, raw)
     if approved_sha256 is not None and m.sha256 != approved_sha256.lower():
         raise ManifestError("manifest hash does not match the approved hash; refusing to run")
-    _validate(m, now or datetime.now(timezone.utc))
+    _validate(m, now or datetime.now(timezone.utc), allow_expired)
     return m
 
 
@@ -117,7 +121,7 @@ def _build(d: dict, raw: str) -> Manifest:
                     stop_conditions=tuple(d["stop_conditions"]), raw=raw)
 
 
-def _validate(m: Manifest, now: datetime) -> None:
+def _validate(m: Manifest, now: datetime, allow_expired: bool = False) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_\-]{3,40}", m.batch_id):
         raise ManifestError("bad batch_id")
     if not re.fullmatch(r"[0-9a-f]{7,40}", m.candidate_commit):
@@ -126,7 +130,7 @@ def _validate(m: Manifest, now: datetime) -> None:
         raise ManifestError("account_suffix must be the staging paper account N70Z")
     if not m.scenarios:
         raise ManifestError("no scenarios")
-    if m.batch_expiry_utc <= now:
+    if m.batch_expiry_utc <= now and not allow_expired:
         raise ManifestError("batch already expired")
     if not 1 <= m.max_scenarios_per_session <= 2:
         raise ManifestError("max_scenarios_per_session must be 1 or 2 (see duration analysis)")

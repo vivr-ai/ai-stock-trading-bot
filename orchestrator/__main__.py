@@ -6,6 +6,14 @@
   init-volume --root PATH --confirm-root PATH        ATTENDED, one-time: initialise an EMPTY mounted
                                                        volume (state dir + sentinel); prints the
                                                        volume id to set as ORCH_VOLUME_ID
+  close-batch --manifest FILE --approved-sha256 HEX --close-conditions ID[,ID...]|none
+              --reason TEXT --operator NAME [--acknowledge-incomplete-activation SID ...]
+                                                       ATTENDED, interactive (TTY): ADMINISTRATIVE,
+                                                       OPERATOR-ATTESTED closure; verifies nothing;
+                                                       takes no timestamp argument (Stage 4, D5)
+  ack-alert --manifest FILE --approved-sha256 HEX --condition ID --operator NAME --note TEXT
+                                                       records an acknowledgement only; it does NOT
+                                                       stop or reduce alerts (Stage 4, D4)
   run       --manifest FILE [--approved-sha256 HEX] --dry-run
                                                        read-only report: manifest + hash, config
                                                        names, schedule, plan, run state; never
@@ -42,9 +50,24 @@ def main(argv=None) -> int:
     iv = sub.add_parser("init-volume")
     iv.add_argument("--root", required=True)
     iv.add_argument("--confirm-root", required=True)
+    cb = sub.add_parser("close-batch")
+    cb.add_argument("--manifest", required=True)
+    cb.add_argument("--approved-sha256", required=True)
+    cb.add_argument("--close-conditions", required=True)
+    cb.add_argument("--reason", required=True)
+    cb.add_argument("--operator", required=True)
+    cb.add_argument("--acknowledge-incomplete-activation", action="append", default=[])
+    ak = sub.add_parser("ack-alert")
+    ak.add_argument("--manifest", required=True)
+    ak.add_argument("--approved-sha256", required=True)
+    ak.add_argument("--condition", required=True)
+    ak.add_argument("--operator", required=True)
+    ak.add_argument("--note", required=True)
     a = p.parse_args(argv)
     if a.cmd == "init-volume":
         return _init_volume(a.root, a.confirm_root)
+    if a.cmd in ("close-batch", "ack-alert"):
+        return _admin(a)
     text = open(a.manifest, encoding="utf-8").read()
     if a.cmd == "validate":
         m = mf.load(text, a.approved_sha256)
@@ -122,7 +145,7 @@ def _run(text: str, sha: str) -> int:
     from .railway_api import RailwayStaging, Target
     from .runner import run_locked
 
-    m = mf.load(text, sha)
+    m = mf.load(text, sha, allow_expired=True)   # Stage 4: an expired batch still alerts; the engine stops it
     state_dir = os.environ["ORCH_STATE_DIR"]
 
     def build_deps(state, lock):
@@ -166,6 +189,28 @@ def _run(text: str, sha: str) -> int:
                               emergency_notify=emergency_notify)
     print(status)
     return code
+
+
+def _volume_check():
+    from .volume import verify_state_storage
+    return verify_state_storage(os.environ.get("ORCH_VOLUME_ROOT", ""), os.environ.get("ORCH_VOLUME_ID", ""),
+                                os.environ.get("ORCH_STATE_DIR", ""))
+
+
+def _admin(a) -> int:
+    """close-batch / ack-alert: storage guard + the runner's process lock; no adapter is built and
+    no credential is read."""
+    from . import admin
+    try:
+        m = mf.load(open(a.manifest, encoding="utf-8").read(), a.approved_sha256, allow_expired=True)
+    except mf.ManifestError as exc:
+        print(f"REFUSED: {exc}. Nothing was written.")
+        return admin.EXIT_REFUSED
+    if a.cmd == "ack-alert":
+        return admin.ack_alert(_volume_check, m, a.approved_sha256, a.condition, a.operator, a.note, out=print)
+    return admin.close_batch(_volume_check, m, a.approved_sha256, a.close_conditions, a.reason, a.operator,
+                             a.acknowledge_incomplete_activation,
+                             isatty=lambda: sys.stdin.isatty() and sys.stdout.isatty(), ask=input, out=print)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,17 @@ Crash consistency (§4.2): source event (run state) -> intent -> provider call -
   * a duplicate delivery is possible after "unknown" and is labelled "<nid> attempt <n>".
 Duplicates are tolerated; silent loss is not.
 
+Stage 4 (plan rev. 4 §5.3, §6; operator decisions D4, D5):
+  * cadence per OPEN condition and invocation: CRITICAL repeats on EVERY invocation, both channels,
+    whatever the providers answered before; ACTION_REQUIRED (Category A only) gets one silent
+    Telegram reminder at the first invocation of each NYSE session day;
+  * operator_ack {condition_id, operator, note, duplicate} is recorded here only. It has NO effect
+    on cadence, severity, category, closure or resumption (D4: recorded, not suppressing);
+  * a batch_closed record closes the conditions it lists only while it is VALID (§6.1): the last
+    run-state event, no torn tail, the approved manifest, closed_conditions = every condition open
+    before it, acknowledged_incomplete = incomplete_activations(). A closure followed by any event
+    is invalid and gets its own CRITICAL condition ("closure_invalid"); it closes nothing.
+
 A damaged line in THIS journal is skipped (logged). That can only cause a re-created intent
 (a duplicate alert) or a re-attempt, never a lost alert, and it can never affect the run state.
 """
@@ -32,11 +43,15 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
+from . import nyse
 from .runstate import is_implied_stop, legacy_event_id
 
 logger = logging.getLogger(__name__)
 
 PENDING_STATUSES = frozenset({"failed", "unknown", "not_attempted"})
+CLOSURE_TYPE = "ADMINISTRATIVE \u2014 OPERATOR-ATTESTED"
+CLOSURE_VERIFICATION = "none performed by the orchestrator"
+ATTESTATION_BASIS = "OPERATOR ATTESTATION \u2014 not independently verified"
 CHANNELS_CRITICAL = ("telegram", "healthchecks")
 CHANNELS_DEFAULT = ("telegram",)
 
@@ -112,8 +127,10 @@ def r4_key(ev: dict) -> str:
                        "torn": any("torn" in str(s) for s in ev.get("scenarios") or [])}, sort_keys=True)
 
 
-def derive_conditions(batch_id: str, events: List[dict]) -> List[Condition]:
-    """Deterministic: the same events always give the same conditions, in event order."""
+def derive_conditions(batch_id: str, events: List[dict], closure_followed_end: bool = False) -> List[Condition]:
+    """Deterministic: the same events always give the same conditions, in event order.
+    A batch_closed followed by any later event (or, with closure_followed_end, the last event when
+    it is a batch_closed) is invalid and yields a CRITICAL/B closure_invalid condition."""
     conds: Dict[str, Condition] = {}
     by_event: Dict[str, str] = {}              # source event id -> condition id
     r4_first: Dict[str, str] = {}               # r4 key -> condition id
@@ -156,7 +173,56 @@ def derive_conditions(batch_id: str, events: List[dict]) -> List[Condition]:
                                    + (f" ({ev.get('reason') or ev.get('outcome') or ev.get('result')})"
                                       if (ev.get('reason') or ev.get('outcome') or ev.get('result')) else ""))
             by_event[eid] = cid
+        elif k == "batch_closed":
+            if i < len(events) - 1 or closure_followed_end:
+                cid = f"{batch_id}:{eid}"
+                conds[cid] = Condition(cid, eid, "closure_invalid", "-", "CRITICAL", "B",
+                                       "administrative closure record is invalid (later run-state events, torn "
+                                       "record, or wrong condition/acknowledgement set); it closes nothing",
+                                       repeats_each_invocation=True)
+                by_event[eid] = cid
+        elif k == "closure_invalid":
+            target = ev.get("closure_event_id")
+            if target in by_event:
+                c = conds[by_event[target]]
+                if ev.get("problems"):
+                    c.what = f"administrative closure record is invalid: {'; '.join(map(str, ev['problems']))}"
+                by_event[eid] = c.condition_id
     return list(conds.values())
+
+
+def last_closure_index(events: List[dict]) -> Optional[int]:
+    return next((i for i in range(len(events) - 1, -1, -1) if events[i].get("kind") == "batch_closed"), None)
+
+
+def required_closure_set(batch_id: str, events_before: List[dict]) -> List[str]:
+    """Every condition open before a closure written after `events_before` (none is closed earlier:
+    an earlier closure is followed by events, so it is invalid and closes nothing)."""
+    return sorted(c.condition_id for c in derive_conditions(batch_id, events_before, closure_followed_end=True))
+
+
+def closure_problems(batch_id: str, events: List[dict], torn_tail: bool, approved_sha256: str,
+                     incomplete: List[str]) -> Optional[List[str]]:
+    """None: no closure recorded. []: the last closure is VALID (§6.1). Otherwise the problems."""
+    idx = last_closure_index(events)
+    if idx is None:
+        return None
+    c, problems = events[idx], []
+    if idx != len(events) - 1:
+        problems.append("run-state events follow the closure")
+    if torn_tail:
+        problems.append("the run-state file ends with a torn record")
+    if c.get("manifest") != approved_sha256:
+        problems.append("closure manifest does not match the approved manifest")
+    if sorted(c.get("closed_conditions") or []) != required_closure_set(batch_id, events[:idx]):
+        problems.append("closed_conditions is not exactly the set of conditions open before the closure")
+    if sorted(c.get("acknowledged_incomplete") or []) != sorted(incomplete):
+        problems.append("acknowledged_incomplete does not equal the incomplete activations")
+    att = c.get("attestations") or []
+    if (c.get("closure_type") != CLOSURE_TYPE or c.get("verification") != CLOSURE_VERIFICATION or len(att) != 3
+            or any(a.get("basis") != ATTESTATION_BASIS or not a.get("confirmed_at") for a in att)):
+        problems.append("closure record is not a complete operator-attested closure")
+    return problems
 
 
 def condition_for_event(batch_id: str, events: List[dict], ev: dict) -> Optional[Condition]:
@@ -172,7 +238,7 @@ def condition_for_event(batch_id: str, events: List[dict], ev: dict) -> Optional
         if c.source_event_id == eid:
             return c
     # A repeat (R4 with the same key) or a batch_stopped mapped onto an implied stop:
-    target = ev.get("stop_of")
+    target = ev.get("stop_of") or ev.get("closure_event_id")
     if ev.get("kind") == "recovery_halt":
         key = r4_key(ev)
         for j, e in enumerate(events[: idx + 1]):
@@ -301,12 +367,14 @@ class Outbox:
         self._results(nid, 1, res)
         return res
 
-    def deliver_pending(self, notifier, make_msg) -> Dict[str, Dict[str, str]]:
+    def deliver_pending(self, notifier, make_msg, exclude: Iterable[str] = ()) -> Dict[str, Dict[str, str]]:
         """At most one attempt per nid per invocation, for channels whose latest status is
-        failed / unknown / not_attempted (an intent without a result counts as unknown)."""
+        failed / unknown / not_attempted (an intent without a result counts as unknown).
+        `exclude`: condition ids closed by a valid closure (no further delivery of any kind)."""
         done: Dict[str, Dict[str, str]] = {}
+        excluded = set(exclude)
         for nid, st in self._latest_status(self.records()).items():
-            if nid in self._attempted_now:
+            if nid in self._attempted_now or st["intent"].get("condition_id") in excluded:
                 continue
             pend = [ch for ch, s in st["channels"].items() if s in PENDING_STATUSES]
             if not pend:
@@ -326,6 +394,54 @@ class Outbox:
             self._results(nid, attempt, res)
             done[nid] = res
         return done
+
+
+    # ---- Stage 4: cadence (plan rev. 4 §5.3) and acknowledgements (D4) -----------------------
+    def apply_cadence(self, conds: Iterable[Condition], notifier, make_msg, render,
+                      session_day: Optional[str]) -> Dict[str, Dict[str, str]]:
+        """For each OPEN condition: CRITICAL -> a repeat on every invocation, both channels,
+        regardless of earlier acceptance (not when its initial was created by this invocation);
+        ACTION_REQUIRED/A -> one silent reminder at the first invocation of each NYSE session day
+        (`session_day`, ET date; None on non-session days), not on the day of its initial.
+        Acknowledgements are deliberately NOT consulted (D4)."""
+        intents = self.intents()
+        out: Dict[str, Dict[str, str]] = {}
+        for c in conds:
+            initial = (intents.get(f"{c.condition_id}:initial") or [None])[0]
+            message = initial["message"] if initial else render(c)
+            if c.severity == "CRITICAL":
+                if initial is not None and initial.get("invocation_id") == self.inv:
+                    continue
+                purpose = f"repeat:{self.inv}"
+            elif session_day is not None:
+                created = _et_date(initial.get("t")) if initial else None
+                purpose = f"reminder:{session_day}"
+                if created == session_day or f"{c.condition_id}:{purpose}" in intents:
+                    continue
+            else:
+                continue
+            if f"{c.condition_id}:{purpose}" in intents:
+                continue
+            out[f"{c.condition_id}:{purpose}"] = self.send(c, purpose, message, notifier, make_msg)
+        return out
+
+    def acks(self) -> List[dict]:
+        return [r for r in self.records() if r.get("kind") == "operator_ack"]
+
+    def record_ack(self, condition_id: str, operator: dict, note: str) -> dict:
+        dup = any(a.get("condition_id") == condition_id for a in self.acks())
+        return self.j.append({"kind": "operator_ack", "t": self._clock().isoformat(), "batch_id": self.batch_id,
+                              "condition_id": condition_id, "operator": operator, "note": note,
+                              "duplicate": dup, "invocation_id": self.inv,
+                              "effect": "recorded only: no effect on alert cadence, severity, category, "
+                                        "closure or resumption (operator decision D4)"})
+
+
+def _et_date(iso: Optional[str]) -> Optional[str]:
+    try:
+        return str(datetime.fromisoformat(str(iso)).astimezone(nyse.ET).date())
+    except (TypeError, ValueError):
+        return None
 
 
 def message_dict(msg) -> dict:

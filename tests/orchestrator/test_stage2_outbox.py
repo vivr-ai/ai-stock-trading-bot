@@ -218,9 +218,17 @@ def test_accepted_is_never_retried_and_failed_is_retried_once_per_invocation(tmp
     eng, _ = _eng(tmp_path, m, w, notifier=n)
     _run(eng)
     eng._ob().deliver_pending(n, eng._make_msg)                    # a second pass in the same invocation
-    assert sum(1 for u in calls if "hc.example" in u) == 1 and not any("telegram" in u for u in calls)
-    last = [r for r in _journal(tmp_path, m) if r["kind"] == "notify_result"][-1]
-    assert (last["channel"], last["status"], last["attempt"]) == ("healthchecks", "failed", 2)
+    init = f"{c.condition_id}:initial"
+    retries = [r for r in _intents(tmp_path, m) if r["nid"] == init]
+    assert [(r["attempt"], r["channels"]) for r in retries] == [(1, ["telegram", "healthchecks"]),
+                                                                (2, ["healthchecks"])]   # accepted: not retried
+    res = [r for r in _journal(tmp_path, m) if r["kind"] == "notify_result" and r["nid"] == init]
+    assert (res[-1]["channel"], res[-1]["status"], res[-1]["attempt"]) == ("healthchecks", "failed", 2)
+    # Stage 4 (D4): the CRITICAL condition ALSO repeats once in this invocation, as its own labelled
+    # nid on both channels, regardless of the earlier acceptance. Retry and repeat are distinct.
+    rep = [r for r in _intents(tmp_path, m) if r["nid"].startswith(f"{c.condition_id}:repeat:")]
+    assert len(rep) == 1 and rep[0]["channels"] == ["telegram", "healthchecks"]
+    assert sum(1 for u in calls if "hc.example" in u) == 2 and sum(1 for u in calls if "telegram" in u) == 1
 
 
 def test_torn_or_damaged_notify_journal_lines_are_tolerated(tmp_path, stub_verify):
