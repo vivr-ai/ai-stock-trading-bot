@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
@@ -26,6 +27,29 @@ from typing import Dict, List, Optional
 
 class RunStateError(RuntimeError):
     pass
+
+
+# Stage 2 (plan rev. 4 §4.3, F9 + F9b): durable events that mean "this batch has stopped", even if
+# the process died before _stop() could write batch_stopped. Every such event is written
+# immediately before a StopBatch is raised; tests pin every StopBatch site to a class.
+IMPLIED_STOP_KINDS = frozenset({"mutation_refused", "cleanup_unverified", "activation_contradicted",
+                                "preflight_blocked", "not_entered", "state_conflict", "phase_overrun"})
+
+
+def is_implied_stop(ev: dict) -> bool:
+    k = ev.get("kind")
+    if k in IMPLIED_STOP_KINDS:
+        return True
+    if k == "activation_result" and ev.get("result") in ("not_applied", "ambiguous"):
+        return True
+    if k == "outcome" and ev.get("outcome") != "PASS":       # NOT_RUN / FAIL / INCONCLUSIVE (F9b)
+        return True
+    return False
+
+
+def legacy_event_id(ev: dict, index: int) -> str:
+    """Stable id for events written before event_id existed."""
+    return f"legacy:{ev.get('t')}:{ev.get('kind')}:{index}"
 
 
 @dataclass
@@ -62,6 +86,7 @@ class RunState:
         self.torn_tail = False                 # True if the file ended with an incomplete line
         self.scenarios: Dict[str, ScenarioState] = {}
         self.batch_stopped: Optional[str] = None
+        self.implied_stop: Optional[dict] = None   # first implied-stop event (F9/F9b), if any
         self._load()
 
     # ---- file access (path or validated dir_fd) -------------------------------------------
@@ -110,12 +135,12 @@ class RunState:
                 continue
             if ev.get("batch_id") != self.batch_id or ev.get("manifest") != self.manifest_sha256:
                 raise RunStateError("run-state log belongs to a different batch/manifest; refusing")
-            self._apply(ev)
+            self._apply(ev, len(self.events))
             self.events.append(ev)
 
     def append(self, kind: str, **data) -> dict:
         ev = {"t": self._clock().isoformat(), "batch_id": self.batch_id, "manifest": self.manifest_sha256,
-              "kind": kind, **data}
+              "kind": kind, "event_id": uuid.uuid4().hex, **data}
         line = json.dumps(ev, sort_keys=True, default=str)
         lead = ""
         fd = self._open(os.O_RDWR | os.O_CREAT | os.O_APPEND)
@@ -133,7 +158,7 @@ class RunState:
             os.fsync(fd)
         finally:
             os.close(fd)
-        self._apply(ev)
+        self._apply(ev, len(self.events))
         self.events.append(ev)
         return ev
 
@@ -141,8 +166,11 @@ class RunState:
     def _sc(self, sid: str) -> ScenarioState:
         return self.scenarios.setdefault(sid, ScenarioState(sid))
 
-    def _apply(self, ev: dict) -> None:
+    def _apply(self, ev: dict, index: int = 0) -> None:
         k, sid = ev["kind"], ev.get("scenario_id")
+        if self.implied_stop is None and is_implied_stop(ev):
+            self.implied_stop = {"event_id": ev.get("event_id") or legacy_event_id(ev, index), "kind": k,
+                                 "scenario_id": sid}
         if k == "batch_stopped":
             self.batch_stopped = ev.get("reason")
             return
@@ -174,9 +202,19 @@ class RunState:
             s.deferred_sessions = tuple(s.deferred_sessions) + (ev.get("session_date"),)
 
     # ---- queries used by the engine -------------------------------------------------
+    @property
+    def stopped_reason(self) -> Optional[str]:
+        """Why the batch is stopped: a recorded batch_stopped, or an implied stop (F9/F9b)."""
+        if self.batch_stopped:
+            return self.batch_stopped
+        if self.implied_stop:
+            return (f"implied stop: {self.implied_stop['kind']} recorded for "
+                    f"{self.implied_stop['scenario_id'] or '-'} (batch_stopped was never written)")
+        return None
+
     def may_activate(self, sid: str) -> bool:
         s = self.scenarios.get(sid)
-        return self.batch_stopped is None and (s is None or not s.activation_attempted)
+        return self.stopped_reason is None and (s is None or not s.activation_attempted)
 
     def ambiguous_activation(self, sid: str) -> bool:
         s = self.scenarios.get(sid)

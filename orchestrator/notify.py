@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import json
 import logging
+import socket
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, time, timezone
-from typing import Callable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
 from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
@@ -43,14 +45,15 @@ class Message:
     action_required: str
     evidence_ref: str
 
-    def text(self) -> str:
+    def text(self, ref: str = "") -> str:
         head = "🚨 CRITICAL" if self.severity == CRITICAL else "⚠️ ACTION REQUIRED"
         return (f"{head} — staging test {self.batch_id}/{self.scenario_id}\n"
                 f"What happened: {self.what}\n"
                 f"System safely stopped: {'yes' if self.safely_stopped else 'NO'}\n"
                 f"Broker (paper *****N70Z): {self.broker_state}\n"
                 f"Action: {self.action_required}\n"
-                f"Evidence: {self.evidence_ref}")
+                f"Evidence: {self.evidence_ref}"
+                + (f"\nRef: {ref} (a repeat or retry of the same reference is the same alert)" if ref else ""))
 
 
 def _post(url: str, data: bytes, timeout: float = 8.0) -> int:
@@ -72,6 +75,56 @@ class Notifier:
         self._now = now
         self.sent: List[Message] = []
         self.queued: List[Message] = []
+
+    # ---- Stage 2: per-channel delivery with honest statuses ---------------------------
+    def send_channels(self, msg: Message, channels: Iterable[str], ref: str = "") -> Dict[str, str]:
+        """Deliver on the named channels now (no queue). Status per channel:
+        accepted (provider took it - NOT proof a person saw it) / failed / unknown / not_attempted."""
+        self.sent.append(msg)
+        out: Dict[str, str] = {}
+        for ch in channels:
+            if not self.enabled:
+                out[ch] = "not_attempted"
+            elif ch == "telegram":
+                out[ch] = self._telegram_status(msg.text(ref))
+            elif ch == "healthchecks":
+                out[ch] = self._hc_status("/fail", f"{msg.scenario_id}: {msg.what}".encode()[:1000])
+            else:
+                out[ch] = "not_attempted"
+        if not self.enabled:
+            logger.warning("NOTIFY (disabled - NOT delivered) %s %s/%s: %s", msg.severity, msg.batch_id,
+                           msg.scenario_id, msg.what)
+        return out
+
+    def _status_of(self, call: Callable[[], int], what: str) -> str:
+        try:
+            st = call()
+        except urllib.error.HTTPError as exc:
+            logger.warning("%s rejected: HTTP %s", what, exc.code)
+            return "failed"
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", None)
+            if isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
+                logger.warning("%s not reachable: %s", what, type(reason).__name__)
+                return "failed"
+            logger.warning("%s outcome unknown: %s", what, type(reason).__name__ if reason else "URLError")
+            return "unknown"
+        except Exception as exc:  # noqa: BLE001 - timeouts, resets: the provider may or may not have it
+            logger.warning("%s outcome unknown: %s", what, type(exc).__name__)    # never log URLs (tokens)
+            return "unknown"
+        return "accepted" if st == 200 else "failed"
+
+    def _telegram_status(self, text: str) -> str:
+        if not (self._tg_token and self._tg_chat):
+            return "not_attempted"
+        url = f"https://api.telegram.org/bot{self._tg_token}/sendMessage"
+        body = urllib.parse.urlencode({"chat_id": self._tg_chat, "text": text}).encode()
+        return self._status_of(lambda: self._post(url, body), "Telegram send")
+
+    def _hc_status(self, suffix: str, body: bytes) -> str:
+        if not self._hc:
+            return "not_attempted"
+        return self._status_of(lambda: self._post(self._hc + suffix, body), "Healthchecks ping")
 
     # ---- policy -------------------------------------------------------------------
     def report(self, msg: Message) -> str:

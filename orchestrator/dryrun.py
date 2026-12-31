@@ -35,7 +35,7 @@ DB_READS = frozenset({"state", "schema_objects", "request_events", "buy_decision
                       "lease_events", "ledger", "fingerprint_ok"})
 RAILWAY_READS = frozenset({"project_token", "latest_deployment", "deployment_status", "deployment_logs",
                            "test_variables", "verified_test_variables", "expected_ids"})
-STATE_READS = frozenset({"scenarios", "events", "batch_stopped", "may_activate", "ambiguous_activation",
+STATE_READS = frozenset({"scenarios", "events", "batch_stopped", "stopped_reason", "implied_stop", "may_activate", "ambiguous_activation",
                          "outcome_of", "deferred_on", "batch_id", "manifest_sha256", "torn_tail"})
 MUTATION_WORDS = ("upsert", "append", "write", "report", "hc_", "flush", "send", "submit", "cancel",
                   "replace", "close", "liquidate", "delete", "post", "put", "patch", "redeploy", "restart")
@@ -75,11 +75,18 @@ class ReadOnlyRunState:
             shadow = RunState.__new__(RunState)
             shadow.path, shadow.batch_id, shadow.manifest_sha256 = path, batch_id, manifest_sha256
             shadow.dir_fd = None
+            shadow.implied_stop = None
             shadow.events, shadow.scenarios, shadow.batch_stopped, shadow.torn_tail = [], {}, None, False
             shadow._load()                                   # read-only: opens the file for reading
             self.events, self.scenarios, self.batch_stopped = shadow.events, shadow.scenarios, shadow.batch_stopped
+            if shadow.batch_stopped is None and shadow.implied_stop:
+                self.batch_stopped = RunState.stopped_reason.fget(shadow)
             self.torn_tail = shadow.torn_tail
             self.note = f"read {len(self.events)} events (unchanged)"
+
+    @property
+    def stopped_reason(self) -> Optional[str]:
+        return self.batch_stopped
 
     may_activate = RunState.may_activate
     ambiguous_activation = RunState.ambiguous_activation

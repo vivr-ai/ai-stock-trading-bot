@@ -84,9 +84,9 @@ def _run_with_storage(storage: ValidatedStorage, m: Manifest, build_deps, fatal_
             state = RunState(f"{m.batch_id}.jsonl", m.batch_id, m.sha256, dir_fd=storage.state_fd)
         except RunStateError as exc:
             # Unreadable state may hide an activation: treat as CRITICAL, never as "unstarted".
-            delivered = _try_notify(fatal_notify, f"run state unreadable: {exc}")
+            delivered = _journalled_fatal(storage.state_fd, m, f"run state unreadable: {exc}", fatal_notify)
             print(f"FATAL CRITICAL - run state unreadable ({exc}); nothing was done. "
-                  f"Notification delivered: {delivered}", file=sys.stderr, flush=True)
+                  f"Provider acceptance: {delivered}", file=sys.stderr, flush=True)
             return EXIT_STATE, f"FATAL: run state unreadable: {exc}"
         deps = build_deps(state, lock)
         if deps.lock is not lock:
@@ -104,6 +104,41 @@ def _run_with_storage(storage: ValidatedStorage, m: Manifest, build_deps, fatal_
             return EXIT_RECOVERY_HALT, str(exc)
     finally:
         lock.release()
+
+
+def _journalled_fatal(state_fd: int, m: Manifest, what: str, fatal_notify) -> dict:
+    """Stage 2: the run-state-unreadable alert is recorded in the notification journal (a
+    separate file on the validated volume), keyed by a fingerprint of the unreadable file, and
+    re-sent on every invocation while the condition persists."""
+    import hashlib
+    import uuid
+
+    from .outbox import Condition, JsonlJournal, Outbox
+
+    try:
+        fd = os.open(f"{m.batch_id}.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=state_fd)
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read()
+        fp = hashlib.sha256(raw[: raw.rfind(b"\n") + 1]).hexdigest()[:16]
+    except OSError:
+        fp = "unopenable"
+    ob = Outbox(JsonlJournal(f"notify-{m.batch_id}.jsonl", dir_fd=state_fd), m.batch_id, uuid.uuid4().hex[:12])
+    c = Condition(f"{m.batch_id}:runstate_unreadable:{fp}", f"runstate_unreadable:{fp}", "runstate_unreadable",
+                  "-", "CRITICAL", None, what, repeats_each_invocation=True)
+    try:
+        purpose = "initial" if not ob.has_intent(f"{c.condition_id}:initial") else f"repeat:{ob.inv}"
+        nid = f"{c.condition_id}:{purpose}"
+        ob._intent(c, purpose, 1, ("telegram", "healthchecks"), {"what": what})
+    except OSError as exc:
+        logger.critical("notification journal unavailable (%s); fatal alert NOT journalled", type(exc).__name__)
+        return _try_notify(fatal_notify, what)
+    res = _try_notify(fatal_notify, what)
+    status = {ch: ("accepted" if v is True else v if isinstance(v, str) else "failed") for ch, v in res.items()}
+    try:
+        ob._results(nid, 1, status)
+    except OSError as exc:
+        logger.critical("could not record the fatal alert result (%s)", type(exc).__name__)
+    return res
 
 
 def _try_notify(fatal_notify, what: str) -> dict:

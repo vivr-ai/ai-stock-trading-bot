@@ -154,6 +154,7 @@ class World:
 
     def hc_fail(self, m=""):
         self.sent.append(("hc_fail", m))
+        return True                     # provider accepted (Stage 2 records per-channel status)
 
     def report(self, msg):
         self.sent.append((msg.severity, msg.what))

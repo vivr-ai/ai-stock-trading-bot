@@ -28,6 +28,8 @@ R16 invariants (Phase 3B2A):
 from __future__ import annotations
 
 import logging
+import os
+import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional
@@ -37,6 +39,7 @@ from .alpaca_ro import AccountGuardError, AlpacaReadError
 from .db_ro import SCHEMA_OBJECTS, DbReadError, copied_count
 from .manifest import Manifest, ScenarioRun
 from .notify import ACTION_REQUIRED, CRITICAL, Message
+from .outbox import Condition, JsonlJournal, Outbox, condition_for_event, deliver, message_dict
 from .railway_api import (CLEARED, AmbiguousWrite, RailwayError, RailwayRejected, RefusedLocally,
                           activation_values, is_cleared, well_formed)
 from .runstate import RunState
@@ -97,6 +100,66 @@ class StopBatch(Exception):
 class Engine:
     def __init__(self, manifest: Manifest, deps: Deps, symbol: str = "VZ"):
         self.m, self.x, self.symbol = manifest, deps, symbol
+        self.invocation_id = uuid.uuid4().hex[:12]
+        self._outbox: Optional[Outbox] = None
+
+    # ---- Stage 2: notification outbox (separate journal; never touches the run state) ------
+    def _ob(self) -> Outbox:
+        if self._outbox is None:
+            st = self.x.state
+            name = f"notify-{self.m.batch_id}.jsonl"
+            if getattr(st, "dir_fd", None) is not None:
+                j = JsonlJournal(name, dir_fd=st.dir_fd)
+            else:
+                j = JsonlJournal(name, directory=os.path.dirname(getattr(st, "path", "") or "") or ".")
+            self._outbox = Outbox(j, self.m.batch_id, self.invocation_id, clock=self.x.now)
+        return self._outbox
+
+    def _render(self, c: Condition) -> dict:
+        """Message for a condition reconstructed from durable state (crash before its alert)."""
+        return message_dict(Message(
+            severity=c.severity, batch_id=self.m.batch_id, scenario_id=c.scenario_id,
+            what=f"{c.what} [reconstructed from durable state]", safely_stopped=False,
+            broker_state="not checked (reconstructed alert; no broker call)",
+            action_required="Check the position and orders in Alpaca and the staging test variables now; "
+                            "follow the operator recovery instructions",
+            evidence_ref=f"run-state log for {self.m.batch_id}"))
+
+    @staticmethod
+    def _make_msg(d: dict) -> Message:
+        return Message(**{k: d[k] for k in Message.__dataclass_fields__})
+
+    def _outbox_cycle(self) -> None:
+        """Every invocation: recreate missing initial intents, then retry failed/unknown deliveries.
+        A notification-journal failure is logged and never blocks the safety flow."""
+        try:
+            ob = self._ob()
+            ob.reconcile(self.x.state.events, self._render)
+            ob.deliver_pending(self.x.notifier, self._make_msg)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.critical("notification outbox unavailable (%s); alerts this run are NOT journalled",
+                            type(exc).__name__)
+
+    def _alert(self, ev: Optional[dict], msg: Message) -> Dict[str, str]:
+        """Alert for a durable source event. Returns per-channel status."""
+        try:
+            ob = self._ob()
+            c = condition_for_event(self.m.batch_id, self.x.state.events, ev) if ev is not None else None
+            if c is None:
+                raise ValueError("no condition for the source event")
+            c.severity = msg.severity
+            if not ob.has_intent(f"{c.condition_id}:initial"):
+                purpose = "initial"
+            elif c.repeats_each_invocation:
+                purpose = f"repeat:{self.invocation_id}"
+            else:
+                return ob.deliver_pending(self.x.notifier, self._make_msg).get(f"{c.condition_id}:initial", {})
+            return ob.send(c, purpose, message_dict(msg), self.x.notifier, self._make_msg)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.critical("notification outbox unavailable (%s); sending this alert UNJOURNALLED",
+                            type(exc).__name__)
+            channels = ("telegram", "healthchecks") if msg.severity == CRITICAL else ("telegram",)
+            return deliver(self.x.notifier, msg, channels, ref="unjournalled")
 
     # ---- entry point -------------------------------------------------------------
     def run_today(self) -> str:
@@ -104,19 +167,20 @@ class Engine:
         Raises IncompleteActivationHalt (R4) before ANY scheduling decision if durable state
         shows an activated scenario without a terminal outcome."""
         self._require_lock()
+        self._outbox_cycle()
         self.recovery_gate()
         st, now = self.x.state, self.x.now()
-        if st.batch_stopped:
-            return f"batch stopped earlier: {st.batch_stopped}"
+        if st.stopped_reason:
+            return f"batch stopped earlier: {st.stopped_reason}"
         if now >= self.m.batch_expiry_utc:
-            st.append("batch_stopped", reason="batch expired")
+            st.append("batch_stopped", reason="batch expired", severity=ACTION_REQUIRED)
             return "batch expired"
         today = now.astimezone(nyse.ET).date()
         if not nyse.eligible(today):
             return "not an eligible NYSE session"
         sessions_used = {s.session_date for s in st.scenarios.values() if s.session_date}
         if str(today) not in sessions_used and len(sessions_used) >= self.m.max_sessions:
-            st.append("batch_stopped", reason="max_sessions reached")
+            st.append("batch_stopped", reason="max_sessions reached", severity=ACTION_REQUIRED)
             return "max sessions reached"
         self.x.notifier.hc_start()
         prev: Optional[ScenarioRun] = None
@@ -183,15 +247,13 @@ class Engine:
         detail = {sid: {"stage": self.x.state.scenarios[sid].stage,
                         "activation_result": self.x.state.scenarios[sid].activation_result}
                   for sid in bad if sid in self.x.state.scenarios}
-        recorded = True
+        recorded, ev = True, None
         try:
-            self.x.state.append("recovery_halt", scenarios=bad, detail=detail,
-                                note="activated scenario without terminal outcome; human review required")
+            ev = self.x.state.append("recovery_halt", scenarios=bad, detail=detail,
+                                     note="activated scenario without terminal outcome; human review required")
         except Exception as exc:  # noqa: BLE001 - halting matters more than recording
             recorded = False
             logger.critical("could not record recovery_halt: %s", type(exc).__name__)
-        delivered = {"telegram": False, "healthchecks": False}
-        n = self.x.notifier
         msg = Message(severity=CRITICAL, batch_id=self.m.batch_id, scenario_id=",".join(bad),
                       what=f"orchestrator restarted with activated scenario(s) {bad} not finished "
                            f"(stages {detail}); test controls may still be armed",
@@ -199,15 +261,9 @@ class Engine:
                       action_required="Check the position and orders in Alpaca and the staging test "
                                       "variables now; follow the operator recovery instructions",
                       evidence_ref=f"run-state log for {self.m.batch_id}")
-        try:
-            if hasattr(n, "critical"):
-                delivered = dict(n.critical(msg))
-            else:                                           # minimal notifier interface
-                delivered["telegram"] = n.report(msg) == "sent"
-                delivered["healthchecks"] = bool(n.hc_fail(f"recovery halt {bad}"))
-        except Exception as exc:  # noqa: BLE001 - a missing/failed adapter is NOT a notification
-            logger.critical("CRITICAL notification failed: %s", type(exc).__name__)
-        logger.critical("RECOVERY HALT: %s (delivered %s)", bad, delivered)
+        status = self._alert(ev, msg)          # each invocation: initial, then a repeat (D4)
+        delivered = {ch: status.get(ch) == "accepted" for ch in ("telegram", "healthchecks")}
+        logger.critical("RECOVERY HALT: %s (provider acceptance %s)", bad, status)
         raise IncompleteActivationHalt(bad, delivered, recorded)
 
     # ---- start gate (Phase 3A, L24 preflight deadline) ----------------------------------
@@ -334,6 +390,7 @@ class Engine:
             raise StopBatch(CRITICAL, sid, "activation already attempted for this scenario; refusing a second",
                             False, self._broker_line())
         if hasattr(st, "unchanged_on_disk") and not st.unchanged_on_disk():
+            st.append("state_conflict", scenario_id=sid, reason="run-state file changed underneath this process")
             raise StopBatch(CRITICAL, sid, "run-state file changed underneath this process (another writer?); "
                                            "refusing to activate", True, self._broker_line())
         values = activation_values(request, faults)
@@ -740,13 +797,18 @@ class Engine:
             return "unknown (broker unreadable)"
 
     def _stop(self, sb: StopBatch) -> None:
-        self.x.state.append("batch_stopped", reason=f"{sb.scenario}: {sb.what}", severity=sb.severity)
-        self.x.notifier.report(Message(severity=sb.severity, batch_id=self.m.batch_id, scenario_id=sb.scenario,
-                                       what=sb.what, safely_stopped=sb.safe, broker_state=sb.broker,
-                                       action_required=("Check the position in Alpaca now; follow "
-                                                        "claude/t1-operator-recovery-instructions-2026-11-27.md"
-                                                        if sb.severity == CRITICAL else
-                                                        "Review the evidence; the batch is stopped and safe"),
-                                       evidence_ref=f"run-state log + evidence for {self.m.batch_id}/{sb.scenario}"))
-        if sb.severity == CRITICAL:
-            self.x.notifier.hc_fail(f"{sb.scenario}: {sb.what}")
+        st = self.x.state
+        extra = {}
+        imp = getattr(st, "implied_stop", None)
+        if imp and not any(e.get("kind") == "batch_stopped" and e.get("stop_of") == imp["event_id"]
+                           for e in st.events):
+            extra["stop_of"] = imp["event_id"]         # same condition as the implied-stop event
+        ev = st.append("batch_stopped", reason=f"{sb.scenario}: {sb.what}", severity=sb.severity,
+                       scenario_id=sb.scenario, **extra)
+        self._alert(ev, Message(severity=sb.severity, batch_id=self.m.batch_id, scenario_id=sb.scenario,
+                                what=sb.what, safely_stopped=sb.safe, broker_state=sb.broker,
+                                action_required=("Check the position in Alpaca now; follow "
+                                                 "claude/t1-operator-recovery-instructions-2026-11-27.md"
+                                                 if sb.severity == CRITICAL else
+                                                 "Review the evidence; the batch is stopped and safe"),
+                                evidence_ref=f"run-state log + evidence for {self.m.batch_id}/{sb.scenario}"))
