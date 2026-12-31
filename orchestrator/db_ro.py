@@ -1,13 +1,27 @@
 """Read-only Postgres adapter for the STAGING database.
 
-Every session is opened with default_transaction_read_only=on and every query
-runs inside an explicit READ ONLY transaction. A dedicated SELECT-only role
-(orchestrator_ro, sql/proposed_roles.sql) is PROPOSED to make this a database
-permission rather than a code convention; it is not created in Phase 2.
+Every session is opened with default_transaction_read_only=on, so each statement runs in an
+implicit READ ONLY transaction enforced by the server. A dedicated SELECT-only role
+(orchestrator_ro, sql/proposed_roles.sql) is PROPOSED to make this a database permission
+rather than a code convention; it is not created yet.
+
+Stage 1b (F7, plan rev. 4 §7.1): every query is bounded by four separate mechanisms -
+  1. libpq connect_timeout (connection establishment);
+  2. server-side statement_timeout;
+  3. a client-side monotonic DEADLINE covering connect + execute + fetch, enforced with a
+     PER-CONNECTION asynchronous psycopg2 connection (async_=1) and a local select() loop.
+     No process-global wait callback is ever installed (psycopg2.extensions.set_wait_callback
+     is NOT used), so no other psycopg2 user in the process is affected. On deadline the
+     connection is closed (never conn.cancel(), whose new connection can itself block);
+  4. TCP keepalives and tcp_user_timeout for a dead peer.
+Asynchronous connections are autocommit: read-only is enforced by the server setting above
+(and later by the R9 role), and each query already used its own connection before.
 """
 from __future__ import annotations
 
 import re
+import select
+import time
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -88,27 +102,66 @@ class DbReadError(RuntimeError):
     pass
 
 
+class DbDeadline(DbReadError):
+    """The client-side deadline expired; the connection was closed."""
+
+
+DB_DEADLINE_S = 25.0
+STATEMENT_TIMEOUT_MS = 15000
+CONNECT_KWARGS = {"connect_timeout": 10, "keepalives": 1, "keepalives_idle": 10, "keepalives_interval": 5,
+                  "keepalives_count": 3, "tcp_user_timeout": 20000}
+
+
+def session_options(statement_timeout_ms: int = STATEMENT_TIMEOUT_MS) -> str:
+    return f"-c default_transaction_read_only=on -c statement_timeout={int(statement_timeout_ms)}"
+
+
+def _wait(conn, deadline: float) -> None:
+    """Drive an asynchronous connection to POLL_OK, never past `deadline` (monotonic seconds)."""
+    import psycopg2
+    import psycopg2.extensions as ext
+
+    while True:
+        state = conn.poll()
+        if state == ext.POLL_OK:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DbDeadline("db deadline exceeded")
+        if state == ext.POLL_READ:
+            ready = select.select([conn.fileno()], [], [], remaining)
+        elif state == ext.POLL_WRITE:
+            ready = select.select([], [conn.fileno()], [], remaining)
+        else:
+            raise psycopg2.OperationalError(f"unexpected poll state {state}")
+        if not any(ready):
+            raise DbDeadline("db deadline exceeded")
+
+
 class StagingDbReader:
     """query(sql, params) -> list[dict]. The default opener uses psycopg2 with a
     read-only session; tests inject a fake."""
 
-    def __init__(self, dsn: str = "", query: Optional[Callable[[str, dict], List[dict]]] = None):
+    def __init__(self, dsn: str = "", query: Optional[Callable[[str, dict], List[dict]]] = None,
+                 deadline_s: float = DB_DEADLINE_S, statement_timeout_ms: int = STATEMENT_TIMEOUT_MS):
         self._dsn = dsn
         self._query = query or self._pg_query
+        self._deadline_s = float(deadline_s)
+        self._statement_timeout_ms = int(statement_timeout_ms)
 
     def _pg_query(self, sql: str, params: dict) -> List[dict]:
         import psycopg2
         import psycopg2.extras
 
-        conn = psycopg2.connect(self._dsn, connect_timeout=10, options="-c default_transaction_read_only=on")
+        deadline = time.monotonic() + self._deadline_s          # ONE deadline for connect+execute+fetch
+        conn = psycopg2.connect(self._dsn, async_=1, options=session_options(self._statement_timeout_ms),
+                                **CONNECT_KWARGS)
         try:
-            conn.set_session(readonly=True, autocommit=False)
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                cur.execute("SET TRANSACTION READ ONLY")
-                cur.execute(sql, params)
-                rows = [dict(r) for r in cur.fetchall()]
-            conn.rollback()
-            return rows
+            _wait(conn, deadline)
+            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+            cur.execute(sql, params)
+            _wait(conn, deadline)
+            return [dict(r) for r in cur.fetchall()]           # rows are already buffered client-side
         finally:
             conn.close()
 

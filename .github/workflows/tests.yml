@@ -12,13 +12,19 @@ jobs:
   pytest:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # Postgres-backed tests (tests/pg_fixture.py) must FAIL, never silently skip, if the
+      # runner's Postgres binaries are missing or a throwaway cluster cannot start (Stage 1b).
+      REQUIRE_PG: "1"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # ledger schema tests read historical commit 763df3e via git show
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          # Aligned with .python-version (operator decision D1). This does NOT prove which Python
+          # Railway runs; that remains a Gate B validation.
+          python-version: "3.12"
       - run: python -m pip install -U pip
       - run: python -m pip install -r requirements.txt pytest
       - name: L21 coverage (release blocker)

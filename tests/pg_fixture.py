@@ -2,7 +2,9 @@
 
 Starts a private cluster in a temp directory on a random port, applies
 db/schema.sql, and yields a DATABASE_URL. Skips the test cleanly if Postgres
-binaries aren't installed. Never touches any real database.
+binaries aren't installed - UNLESS REQUIRE_PG=1 is set (CI sets it), in which case a missing
+or unstartable Postgres FAILS the test, so Postgres-backed tests can never be silently skipped.
+Never touches any real database.
 """
 import glob
 import os
@@ -23,6 +25,12 @@ def _bin(name):
     return found[-1] if found else None
 
 
+def _skip_or_fail(msg):
+    if os.environ.get("REQUIRE_PG") == "1":
+        pytest.fail(f"REQUIRE_PG=1 but {msg}")
+    pytest.skip(msg)
+
+
 def _free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -35,7 +43,7 @@ def _free_port():
 def pg_url():
     initdb, pg_ctl = _bin("initdb"), _bin("pg_ctl")
     if not initdb or not pg_ctl:
-        pytest.skip("Postgres binaries not available")
+        _skip_or_fail("Postgres binaries not available")
     base = tempfile.mkdtemp(prefix="pgtest-")
     data = os.path.join(base, "data")
     as_user = []
@@ -51,7 +59,7 @@ def pg_url():
                        check=True, capture_output=True)
     except (subprocess.CalledProcessError, FileNotFoundError, KeyError, LookupError) as exc:
         shutil.rmtree(base, ignore_errors=True)
-        pytest.skip(f"could not start a test Postgres: {exc}")
+        _skip_or_fail(f"could not start a test Postgres: {exc}")
     url = f"postgresql://postgres@127.0.0.1:{port}/postgres"
     import psycopg2
 
