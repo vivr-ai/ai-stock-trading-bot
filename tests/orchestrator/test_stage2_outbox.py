@@ -350,6 +350,7 @@ SITES = {
     ("_cleanup", "cleanup refused: "): "R4",
     ("run_today", "activation outcome unknown after an orchestrator restart"): "STATE",
     ("_verify_and_record", None): "IMPLIED:outcome",
+    ("_tick", "phase "): "IMPLIED:phase_overrun",   # Stage 5: phase_overrun written first
     ("_admin_stop", None): "STATE",          # expiry / session limit / recorded outcome: re-derived each run
 }
 

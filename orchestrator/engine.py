@@ -38,6 +38,7 @@ from typing import Callable, Dict, List, Optional
 from . import nyse
 from .alpaca_ro import AccountGuardError, AlpacaReadError, count_orders
 from .db_ro import SCHEMA_OBJECTS, DbReadError, copied_count
+from .heartbeat import Heartbeat, PhaseOverrun
 from .manifest import Manifest, ScenarioRun
 from .notify import ACTION_REQUIRED, CRITICAL, Message
 from .outbox import (Condition, JsonlJournal, Outbox, closure_problems, condition_for_event, deliver,
@@ -105,6 +106,7 @@ class Engine:
         self.invocation_id = uuid.uuid4().hex[:12]
         self._outbox: Optional[Outbox] = None
         self.exit_kind = "ok"            # Stage 4: "ok" | "closed" (valid administrative closure)
+        self.hb = Heartbeat(deps.notifier, deps.now, self._critical_open)     # Stage 5 (§7.2)
 
     # ---- Stage 2: notification outbox (separate journal; never touches the run state) ------
     def _ob(self) -> Outbox:
@@ -131,6 +133,24 @@ class Engine:
     @staticmethod
     def _make_msg(d: dict) -> Message:
         return Message(**{k: d[k] for k in Message.__dataclass_fields__})
+
+    def _critical_open(self) -> bool:
+        """True while any open condition is CRITICAL: no success ping may be sent (§5.2)."""
+        try:
+            return any(c.severity == CRITICAL for c in derive_conditions(self.m.batch_id, self.x.state.events))
+        except Exception:  # noqa: BLE001 - if unknown, treat as open: never ping falsely healthy
+            return True
+
+    def _tick(self, sid: str) -> None:
+        """One bounded-loop iteration completed: progress ping (throttled) or phase overrun."""
+        try:
+            self.hb.iteration_completed()
+        except PhaseOverrun as exc:
+            self.x.state.append("phase_overrun", scenario_id=sid, phase=exc.phase,
+                                deadline=exc.deadline.isoformat(), at=exc.now.isoformat())
+            raise StopBatch(CRITICAL, sid, f"phase {exc.phase} overran its deadline "
+                                           f"({exc.deadline.isoformat()}); the orchestrator may be stuck", False,
+                            self._broker_line())
 
     def _session_day(self) -> Optional[str]:
         today = self.x.now().astimezone(nyse.ET).date()
@@ -188,6 +208,7 @@ class Engine:
             return closed
         self._outbox_cycle()                   # step 5 (and the cadence for every open condition)
         self.recovery_gate()                   # step 6: R4, exit 4
+        self.hb.liveness()                     # Stage 5: suppressed while any CRITICAL is open
         st, now = self.x.state, self.x.now()
         if st.stopped_reason:                  # step 7: no scenario, preflight or mutation; exit 8
             return f"batch stopped earlier: {st.stopped_reason}"
@@ -201,7 +222,6 @@ class Engine:
         if str(today) not in sessions_used and len(sessions_used) >= self.m.max_sessions:
             self._admin_stop("max_sessions reached")
             return "max sessions reached"
-        self.x.notifier.hc_start()
         prev: Optional[ScenarioRun] = None
         for run in self.m.scenarios:
             out = st.outcome_of(run.scenario_id)
@@ -242,7 +262,7 @@ class Engine:
             if result != PASS:
                 return f"stopped: {run.scenario_id} {result}"
             prev = run
-        self.x.notifier.hc_ping("batch idle/complete")
+        self.hb.liveness("batch idle/complete")
         return "batch complete" if all(st.outcome_of(r.scenario_id) == PASS for r in self.m.scenarios) else "idle"
 
     # ---- Stage 4: administrative closure (plan rev. 4 §6.1, §6.2 step 4) ----------------------
@@ -259,6 +279,7 @@ class Engine:
         closure = st.events[idx]
         if not problems:
             self.exit_kind = "closed"
+            self.hb.liveness("liveness: batch closed")
             try:
                 self._ob().deliver_pending(self.x.notifier, self._make_msg,
                                            exclude=closure.get("closed_conditions") or [])
@@ -355,7 +376,7 @@ class Engine:
             st.append("preflight_blocked", scenario_id=sid, reason=spec.blocker)
             raise StopBatch(ACTION_REQUIRED, sid, f"not runnable unattended: {spec.blocker}", True,
                             self._broker_line())
-        self._wait_until(slot - PREFLIGHT_LEAD)
+        self._wait_until(slot - PREFLIGHT_LEAD, "wait_preflight", sid)
         late = self._start_gate(run, None, slot)        # re-check after waiting (clock may have moved)
         if late is not None:
             st.append("deferred", scenario_id=sid, session_date=str(today), reason=late, slot=slot.isoformat())
@@ -366,7 +387,7 @@ class Engine:
             raise StopBatch(ACTION_REQUIRED, sid, f"preflight blocked: {pre['failures']}", True,
                             self._broker_line())
         st.append("preflight_ok", scenario_id=sid, session_date=str(today), checks=pre["checks"])
-        self._wait_until(slot)
+        self._wait_until(slot, "wait_slot", sid)
         if self.x.now() > slot + ACTIVATION_GRACE:
             st.append("deferred", scenario_id=sid, session_date=str(today),
                       reason="activation window passed after preflight", slot=slot.isoformat())
@@ -379,8 +400,8 @@ class Engine:
         facts_extra = {}
         if spec.scenario_id == "T5":
             facts_extra["outage_window"] = self._outage_window(run.faults, t_act)
-        self._monitor(run, spec, t_act, expiry)
-        self._cleanup(sid, before)
+        self._monitor_in_phase(run, spec, t_act, expiry)
+        self._cleanup_in_phase(sid, before)
         return self._verify_and_record(run, spec, t_act, facts_extra)
 
     # ---- preflight ---------------------------------------------------------------
@@ -544,19 +565,21 @@ class Engine:
         old = (before.get("deployment") or {}).get("id")
         old_epoch = (before.get("db") or {}).get("lease_epoch")
         deadline = self.x.now() + timedelta(seconds=STARTUP_TIMEOUT_S)
-        while self.x.now() < deadline:
-            self.x.sleep(POLL_SLOW_S)
-            try:
-                dep = self.x.railway.latest_deployment()
-                s = self.x.db.state()
-            except (RailwayError, DbReadError):
-                continue
-            if dep and dep.get("id") != old and dep.get("status") == "SUCCESS" and \
-                    old_epoch is not None and s.get("lease_epoch", 0) > old_epoch and \
-                    str(s.get("lease_holder") or "").startswith(dep["id"][:8]):
-                self.x.state.append("startup_verified", scenario_id=sid, deployment=dep["id"],
-                                    lease_epoch=s.get("lease_epoch"))
-                return
+        with self.hb.phase("await_deployment", deadline):
+            while self.x.now() < deadline:
+                self.x.sleep(POLL_SLOW_S)
+                self._tick(sid)
+                try:
+                    dep = self.x.railway.latest_deployment()
+                    s = self.x.db.state()
+                except (RailwayError, DbReadError):
+                    continue
+                if dep and dep.get("id") != old and dep.get("status") == "SUCCESS" and \
+                        old_epoch is not None and s.get("lease_epoch", 0) > old_epoch and \
+                        str(s.get("lease_holder") or "").startswith(dep["id"][:8]):
+                    self.x.state.append("startup_verified", scenario_id=sid, deployment=dep["id"],
+                                        lease_epoch=s.get("lease_epoch"))
+                    return
         self.x.state.append("startup_unverified", scenario_id=sid)
         # Not proven running. Broker monitoring still decides whether an entry happened.
 
@@ -566,6 +589,14 @@ class Engine:
         orders = a.orders(self.symbol, since.isoformat(), (self.x.now() + timedelta(minutes=1)).isoformat())
         pos = a.position(self.symbol)
         return orders, pos
+
+    def _monitor_in_phase(self, run: ScenarioRun, spec, t_act: datetime, expiry: datetime) -> None:
+        entry_deadline = expiry + timedelta(minutes=5)
+        flat_deadline = t_act + timedelta(minutes=EXIT_START_MIN + spec.exit_resolve_min)
+        # Phase deadline: past every deadline the monitor enforces itself (the last is "broker
+        # unreadable" at flat_deadline + 10 min), so the monitor's own stops always come first.
+        with self.hb.phase("monitor", max(entry_deadline, flat_deadline + timedelta(minutes=10))):
+            self._monitor(run, spec, t_act, expiry)
 
     def _monitor(self, run: ScenarioRun, spec, t_act: datetime, expiry: datetime) -> None:
         sid = run.scenario_id
@@ -578,6 +609,7 @@ class Engine:
             now = self.x.now()
             fast = t_act + timedelta(minutes=EXIT_START_MIN - 2) <= now <= flat_deadline
             self.x.sleep(POLL_FAST_S if fast else POLL_SLOW_S)
+            self._tick(sid)
             now = self.x.now()
             self._check_activation(sid)                 # reads only; no-op once verified
             try:
@@ -602,7 +634,7 @@ class Engine:
                 entered = any(o.get("client_order_id") == entry_cid for o in orders)
                 if not entered and now > entry_deadline:
                     self.x.state.append("not_entered", scenario_id=sid)
-                    self._cleanup(sid, {})
+                    self._cleanup_in_phase(sid, {})
                     self.x.state.append("outcome", scenario_id=sid, outcome="NOT_RUN")
                     raise StopBatch(ACTION_REQUIRED, sid, "test did not enter before its expiry (NOT RUN); "
                                                           "controls cleared", True, self._broker_line(pos, orders))
@@ -620,7 +652,7 @@ class Engine:
             if entered and qty == 0 and not open_ours and filled_sells:
                 self.x.state.append("broker_flat", scenario_id=sid, at=now.isoformat())
                 # Wait past the bot's next cycle so test_closed is recorded before cleanup.
-                self._wait_until(nyse.next_cycle_after(now) + timedelta(seconds=60))
+                self._wait_until(nyse.next_cycle_after(now) + timedelta(seconds=60), "monitor", sid)
                 return
             if now > flat_deadline:
                 raise StopBatch(CRITICAL, sid, "exit not resolved by its deadline (stalled)", False,
@@ -721,6 +753,11 @@ class Engine:
         st.append("cleanup_verified", scenario_id=sid, deployment=dep["id"], lease_epoch=epoch)
 
     # ---- cleanup (one write, evidence-verified) ------------------------------------
+    def _cleanup_in_phase(self, sid: str, before: dict) -> None:
+        # Bounded by the new-deployment wait (600 s) plus the verification reads.
+        with self.hb.phase("cleanup", self.x.now() + timedelta(seconds=STARTUP_TIMEOUT_S, minutes=10)):
+            self._cleanup(sid, before)
+
     def _cleanup(self, sid: str, before: dict) -> None:
         st = self.x.state
         # 1 Never while an exit could be unresolved:
@@ -834,9 +871,15 @@ class Engine:
         start = t_act + timedelta(minutes=1, seconds=0)     # bot start-up ~1 min after the write
         return (start + timedelta(minutes=int(a)), start + timedelta(minutes=int(b)))
 
-    def _wait_until(self, t: datetime) -> None:
-        while self.x.now() < t:
-            self.x.sleep(min(60.0, max(1.0, (t - self.x.now()).total_seconds())))
+    def _wait_until(self, t: datetime, phase: Optional[str] = None, sid: str = "-") -> None:
+        if phase is None:
+            while self.x.now() < t:
+                self.x.sleep(min(60.0, max(1.0, (t - self.x.now()).total_seconds())))
+            return
+        with self.hb.phase(phase, t):
+            while self.x.now() < t:
+                self.x.sleep(min(60.0, max(1.0, (t - self.x.now()).total_seconds())))
+                self._tick(sid)
 
     def _broker_line(self, pos=None, orders=None) -> str:
         try:
