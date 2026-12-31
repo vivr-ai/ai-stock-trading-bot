@@ -40,7 +40,7 @@ from .alpaca_ro import AccountGuardError, AlpacaReadError, count_orders
 from .db_ro import SCHEMA_OBJECTS, DbReadError, copied_count
 from .heartbeat import Heartbeat, PhaseOverrun
 from .manifest import Manifest, ScenarioRun
-from .notify import ACTION_REQUIRED, CRITICAL, Message
+from .notify import ACTION_REQUIRED, CRITICAL, RECOVERY_GUIDE, Message
 from .outbox import (Condition, JsonlJournal, Outbox, closure_problems, condition_for_event, deliver,
                      derive_conditions, last_closure_index, message_dict)
 from .railway_api import (CLEARED, AmbiguousWrite, RailwayError, RailwayRejected, RefusedLocally,
@@ -126,8 +126,8 @@ class Engine:
             severity=c.severity, batch_id=self.m.batch_id, scenario_id=c.scenario_id,
             what=f"{c.what} [reconstructed from durable state]", safely_stopped=False,
             broker_state="not checked (reconstructed alert; no broker call)",
-            action_required="Check the position and orders in Alpaca and the staging test variables now; "
-                            "follow the operator recovery instructions",
+            action_required="Check the position and orders in Alpaca and all three staging test variables "
+                            f"now; follow {RECOVERY_GUIDE} (sections F and I)",
             evidence_ref=f"run-state log for {self.m.batch_id}"))
 
     @staticmethod
@@ -296,7 +296,7 @@ class Engine:
                                      "the batch is NOT closed and every open condition stays open",
                                 safely_stopped=False, broker_state="not checked (no broker call at this step)",
                                 action_required="Review the run state and re-run close-batch if the batch "
-                                                "should be closed; follow the operator recovery guide",
+                                                f"should be closed; follow {RECOVERY_GUIDE} (section I)",
                                 evidence_ref=f"run-state log for {self.m.batch_id}"))
         return None
 
@@ -332,8 +332,8 @@ class Engine:
                       what=f"orchestrator restarted with activated scenario(s) {bad} not finished "
                            f"(stages {detail}); test controls may still be armed",
                       safely_stopped=False, broker_state="not checked (recovery gate makes no external calls)",
-                      action_required="Check the position and orders in Alpaca and the staging test "
-                                      "variables now; follow the operator recovery instructions",
+                      action_required="Check the position and orders in Alpaca and all three staging test "
+                                      f"variables now; follow {RECOVERY_GUIDE} (section E, R4)",
                       evidence_ref=f"run-state log for {self.m.batch_id}")
         status = self._alert(ev, msg)          # each invocation: initial, then a repeat (D4)
         delivered = {ch: status.get(ch) == "accepted" for ch in ("telegram", "healthchecks")}
@@ -950,9 +950,10 @@ class Engine:
         self._alert(ev, Message(severity=severity, batch_id=self.m.batch_id, scenario_id=sb.scenario,
                                 what=sb.what, safely_stopped=sb.safe if severity == CRITICAL else True,
                                 broker_state=broker,
-                                action_required=("Check the position in Alpaca now; follow "
-                                                 "claude/t1-operator-recovery-instructions-2026-11-27.md"
+                                action_required=(f"Check the position in Alpaca and all three staging test "
+                                                 f"variables now; follow {RECOVERY_GUIDE} (section F)"
                                                  if severity == CRITICAL else
                                                  "Review the evidence; the broker was read flat and the batch "
-                                                 "is stopped"),
+                                                 f"is stopped. Close it with close-batch ({RECOVERY_GUIDE}, "
+                                                 "section I)"),
                                 evidence_ref=f"run-state log + evidence for {self.m.batch_id}/{sb.scenario}"))

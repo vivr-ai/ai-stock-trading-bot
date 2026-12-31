@@ -26,6 +26,7 @@ from typing import Callable, Optional, Tuple
 from .engine import Deps, Engine, IncompleteActivationHalt
 from .lock import LockError, LockHeld, ProcessLock
 from .manifest import Manifest
+from .notify import RECOVERY_GUIDE
 from .runstate import RunState, RunStateError
 from .volume import StorageError, ValidatedStorage
 
@@ -41,7 +42,7 @@ def storage_failure(exc: StorageError, emergency_notify: Optional[Callable[[str]
     emergency alert may be attempted; its result is printed only, never durably recorded."""
     what = (f"STORAGE VALIDATION FAILED ({exc.step}): {exc.detail}. Prior activations cannot be ruled out; "
             "nothing was read, written or called")
-    banner = f"FATAL CRITICAL - {what}"
+    banner = f"FATAL CRITICAL - {what}\n  Follow {RECOVERY_GUIDE} (sections F and H)."
     if emergency_notify is not None:
         res = _try_notify(emergency_notify, what)
         banner += ("\n  UNJOURNALLED EMERGENCY ALERT attempted - provider accepted: "
@@ -108,7 +109,8 @@ def _run_with_storage(storage: ValidatedStorage, m: Manifest, build_deps, fatal_
         except IncompleteActivationHalt as exc:
             banner = ("FATAL CRITICAL - ORCHESTRATOR RECOVERY HALT\n"
                       f"  {exc}\n"
-                      "  Test controls may still be armed. Nothing was written. Human review required.")
+                      "  Test controls may still be armed. Nothing was written. Human review required.\n"
+                      f"  Follow {RECOVERY_GUIDE} (section E).")
             if not any(exc.delivered.values()):
                 banner += "\n  NO NOTIFICATION WAS DELIVERED (notifications not configured or failed)."
             print(banner, file=sys.stderr, flush=True)

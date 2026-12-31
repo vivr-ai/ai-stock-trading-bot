@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, Iterable, List, Optional
 logger = logging.getLogger(__name__)
 CRITICAL, ACTION_REQUIRED, PASS = "CRITICAL", "ACTION_REQUIRED", "PASS"
+RECOVERY_GUIDE = "orchestrator/OPERATOR_RECOVERY_GUIDE.md"     # Stage 6: named by every alert
 
 
 @dataclass

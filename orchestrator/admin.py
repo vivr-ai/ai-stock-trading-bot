@@ -25,6 +25,7 @@ from typing import Callable, Iterable, List, Optional
 
 from .lock import LockError, LockHeld, ProcessLock
 from .manifest import Manifest
+from .notify import RECOVERY_GUIDE
 from .outbox import (ATTESTATION_BASIS, CLOSURE_TYPE, CLOSURE_VERIFICATION, JsonlJournal, Outbox,
                      closure_problems, derive_conditions, last_closure_index, required_closure_set)
 from .runstate import RunState, RunStateError
@@ -139,7 +140,8 @@ def close_batch(storage_check: Callable[[], ValidatedStorage], m: Manifest, appr
                 f"{c.get('closure_type')}); nothing was written.")
             return EXIT_OK
         if st.torn_tail:
-            out("REFUSED: the run-state file ends with a torn record; review it first (recovery guide). "
+            out(f"REFUSED: the run-state file ends with a torn record; review it first ({RECOVERY_GUIDE}, "
+                "section E). "
                 "Nothing was written.")
             return EXIT_REFUSED
         required = required_closure_set(m.batch_id, st.events)

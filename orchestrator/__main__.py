@@ -166,19 +166,21 @@ def _run(text: str, sha: str) -> int:
         )
 
     def fatal_notify(what):
-        from .notify import CRITICAL, Message
+        from .notify import CRITICAL, RECOVERY_GUIDE, Message
         n = Notifier(os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", ""),
                      os.environ.get("HEALTHCHECK_ORCH_URL", ""), enabled=os.environ.get("ORCH_NOTIFY") == "1")
         return n.critical(Message(CRITICAL, m.batch_id, "-", what, False, "not checked",
-                                  "Review the orchestrator volume and staging controls now", "run-state log"))
+                                  "Review the orchestrator volume and all three staging test variables now; "
+                                  f"follow {RECOVERY_GUIDE} (sections F and H)", "run-state log"))
 
     def emergency_notify(what):
-        from .notify import CRITICAL, Message
+        from .notify import CRITICAL, RECOVERY_GUIDE, Message
         n = Notifier(os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", ""),
                      os.environ.get("HEALTHCHECK_ORCH_URL", ""), enabled=os.environ.get("ORCH_NOTIFY") == "1")
         return n.critical(Message(CRITICAL, m.batch_id, "-", f"UNJOURNALLED EMERGENCY ALERT: {what}", False,
                                   "not checked (no adapter is used when storage fails)",
-                                  "Check the orchestrator volume, the staging controls and the broker now",
+                                  "Check the orchestrator volume, all three staging test variables and the "
+                                  f"broker now; follow {RECOVERY_GUIDE} (sections F and H)",
                                   "none - storage unavailable"))
 
     def storage_check():
