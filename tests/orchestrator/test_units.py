@@ -195,16 +195,21 @@ def test_pass_never_notifies_and_disabled_never_sends():
     assert n.report(_msg(notify.CRITICAL)) == "disabled" and posts == []
 
 
-def test_action_required_waits_for_waking_hours_critical_does_not():
+def test_action_required_is_sent_immediately_and_silently_overnight_critical_is_loud():
+    """Operator decision D3 (plan rev. 4 §5.2) REPLACES the former waking-hours queue, which lost
+    overnight alerts (gap 2): ACTION_REQUIRED (Category A only) is sent at once, silently, with no
+    Healthchecks /fail; CRITICAL is sent at once with sound and a Healthchecks /fail."""
     posts = []
     t = {"now": datetime(2027, 1, 4, 16, 30, tzinfo=timezone.utc)}          # 02:30 Brisbane
     n = notify.Notifier("TOKEN", "CHAT", "https://hc-ping.com/abc", enabled=True,
-                        post=lambda u, b: posts.append(u) or 200, now=lambda: t["now"])
-    assert n.report(_msg(notify.ACTION_REQUIRED)) == "queued" and posts == []
+                        post=lambda u, b: posts.append((u, b)) or 200, now=lambda: t["now"])
+    assert n.report(_msg(notify.ACTION_REQUIRED)) == "sent"
+    assert len(posts) == 1 and "api.telegram.org" in posts[0][0] and b"disable_notification=true" in posts[0][1]
+    assert not hasattr(n, "queued") and not hasattr(n, "flush_queue")
+    posts.clear()
     assert n.report(_msg(notify.CRITICAL)) == "sent"
-    assert any("api.telegram.org" in u for u in posts) and any(u.endswith("/fail") for u in posts)
-    t["now"] = datetime(2027, 1, 4, 22, 0, tzinfo=timezone.utc)             # 08:00 Brisbane
-    assert n.flush_queue() == 1
+    tg = [b for u, b in posts if "api.telegram.org" in u]
+    assert tg and b"disable_notification" not in tg[0] and any(u.endswith("/fail") for u, _ in posts)
 
 
 def test_telegram_failure_falls_back_to_healthchecks_and_never_logs_the_token(caplog):

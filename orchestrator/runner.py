@@ -40,8 +40,9 @@ def storage_failure(exc: StorageError, emergency_notify: Optional[Callable[[str]
     if emergency_notify is not None:
         res = _try_notify(emergency_notify, what)
         banner += ("\n  UNJOURNALLED EMERGENCY ALERT attempted - provider accepted: "
-                   f"telegram={'yes' if res.get('telegram') else 'no'}, "
-                   f"healthchecks={'yes' if res.get('healthchecks') else 'no'} - NOT durably recorded")
+                   f"telegram={'yes' if res.get('telegram') in (True, 'accepted') else 'no'}, "
+                   f"healthchecks={'yes' if res.get('healthchecks') in (True, 'accepted') else 'no'} "
+                   "- NOT durably recorded")
     else:
         banner += "\n  No emergency alert attempted."
     print(banner, file=sys.stderr, flush=True)

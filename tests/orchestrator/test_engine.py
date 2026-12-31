@@ -142,6 +142,13 @@ class World:
     def open_orders(self):
         return [o for o in self._broker()[0] if o["status"] in E.WORKING]
 
+    # Stage 3 strict reads (the real adapter validates completeness; the fake returns its own rows)
+    def positions_strict(self):
+        return self.positions()
+
+    def open_orders_strict(self):
+        return self.open_orders()
+
     def fills(self, d):
         return []
 

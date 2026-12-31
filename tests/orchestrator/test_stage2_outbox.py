@@ -96,10 +96,17 @@ def test_after_a_recorded_stop_with_stop_of_there_is_one_condition(tmp_path, stu
     st = _st(tmp_path, m, w)
     st.append("preflight_ok", scenario_id="T6", session_date="2027-01-04")
     imp = st.append("preflight_blocked", scenario_id="T6", failures=["x"])
-    st.append("batch_stopped", reason="T6: preflight blocked", severity=ACTION_REQUIRED, stop_of=imp["event_id"])
+    st.append("batch_stopped", reason="T6: preflight blocked", severity=ACTION_REQUIRED, category="A",
+              stop_of=imp["event_id"])
     conds = OB.derive_conditions(m.batch_id, st.events)
     assert [c.condition_id for c in conds] == [f"{m.batch_id}:{imp['event_id']}"]
     assert conds[0].severity == ACTION_REQUIRED and conds[0].what == "T6: preflight blocked"
+    # Stage 3 rule: ACTION_REQUIRED without Category A evidence is CRITICAL / B.
+    st2 = RunState(str(tmp_path / "s2.jsonl"), m.batch_id, m.sha256, clock=w.now)
+    imp2 = st2.append("preflight_blocked", scenario_id="T6", failures=["x"])
+    st2.append("batch_stopped", reason="r", severity=ACTION_REQUIRED, stop_of=imp2["event_id"])
+    c2 = OB.derive_conditions(m.batch_id, st2.events)[0]
+    assert (c2.severity, c2.category) == (CRITICAL, "B")
 
 
 def test_live_stop_records_stop_of_and_alerts_once(tmp_path, stub_verify):
@@ -335,6 +342,7 @@ SITES = {
     ("_cleanup", "cleanup refused: "): "R4",
     ("run_today", "activation outcome unknown after an orchestrator restart"): "STATE",
     ("_verify_and_record", None): "IMPLIED:outcome",
+    ("_admin_stop", None): "STATE",          # expiry / session limit / recorded outcome: re-derived each run
 }
 
 

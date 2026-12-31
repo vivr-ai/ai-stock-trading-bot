@@ -36,6 +36,23 @@ def d(x: Any) -> Optional[Decimal]:
         return None
 
 
+STRICT_ORDER_LIMIT = 500
+
+
+def _require_rows(rows: Any, keys: tuple, what: str) -> List[dict]:
+    if not isinstance(rows, list):
+        raise AlpacaReadError(f"{what}: response is not a list (incomplete evidence)")
+    for r in rows:
+        if not isinstance(r, dict) or any(k not in r for k in keys):
+            raise AlpacaReadError(f"{what}: an element lacks required fields (incomplete evidence)")
+    return rows
+
+
+def count_orders(rows: List[dict]) -> int:
+    """Top-level open orders plus their nested legs."""
+    return sum(1 + len(r.get("legs") or []) for r in rows)
+
+
 def _default_ssl() -> ssl.SSLContext:
     try:
         import certifi
@@ -129,6 +146,26 @@ class AlpacaReadOnly:
         if st != 200:
             raise AlpacaReadError(f"positions read failed (HTTP {st})")
         return list(rows or [])
+
+    # ---- Stage 3 strict reads (stop classification only) -----------------------------
+    # The ordinary reads above treat a 200 with a null body as "no rows". These variants are used
+    # ONLY to decide Category A (evidence of flat), so anything incomplete is an error, never "flat".
+    def positions_strict(self) -> List[dict]:
+        self._require_guard()
+        st, rows = self._get("/v2/positions")
+        if st != 200:
+            raise AlpacaReadError(f"positions read failed (HTTP {st})")
+        return _require_rows(rows, ("symbol", "qty"), "positions")
+
+    def open_orders_strict(self) -> List[dict]:
+        self._require_guard()
+        st, rows = self._get("/v2/orders", {"status": "open", "nested": "true", "limit": STRICT_ORDER_LIMIT})
+        if st != 200:
+            raise AlpacaReadError(f"open orders read failed (HTTP {st})")
+        rows = _require_rows(rows, ("id", "status", "symbol"), "open orders")
+        if len(rows) >= STRICT_ORDER_LIMIT:
+            raise AlpacaReadError("open orders possibly truncated (limit reached)")
+        return rows
 
     def fills(self, date_iso: str) -> List[dict]:
         self._require_guard()

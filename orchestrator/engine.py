@@ -29,13 +29,14 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional
 
 from . import nyse
-from .alpaca_ro import AccountGuardError, AlpacaReadError
+from .alpaca_ro import AccountGuardError, AlpacaReadError, count_orders
 from .db_ro import SCHEMA_OBJECTS, DbReadError, copied_count
 from .manifest import Manifest, ScenarioRun
 from .notify import ACTION_REQUIRED, CRITICAL, Message
@@ -147,7 +148,7 @@ class Engine:
             c = condition_for_event(self.m.batch_id, self.x.state.events, ev) if ev is not None else None
             if c is None:
                 raise ValueError("no condition for the source event")
-            c.severity = msg.severity
+            c.severity = msg.severity                # = the severity just persisted (immutable from here)
             if not ob.has_intent(f"{c.condition_id}:initial"):
                 purpose = "initial"
             elif c.repeats_each_invocation:
@@ -173,14 +174,14 @@ class Engine:
         if st.stopped_reason:
             return f"batch stopped earlier: {st.stopped_reason}"
         if now >= self.m.batch_expiry_utc:
-            st.append("batch_stopped", reason="batch expired", severity=ACTION_REQUIRED)
+            self._admin_stop("batch expired")
             return "batch expired"
         today = now.astimezone(nyse.ET).date()
         if not nyse.eligible(today):
             return "not an eligible NYSE session"
         sessions_used = {s.session_date for s in st.scenarios.values() if s.session_date}
         if str(today) not in sessions_used and len(sessions_used) >= self.m.max_sessions:
-            st.append("batch_stopped", reason="max_sessions reached", severity=ACTION_REQUIRED)
+            self._admin_stop("max_sessions reached")
             return "max sessions reached"
         self.x.notifier.hc_start()
         prev: Optional[ScenarioRun] = None
@@ -190,7 +191,7 @@ class Engine:
                 prev = run
                 continue
             if out is not None:
-                st.append("batch_stopped", reason=f"{run.scenario_id} {out}")
+                self._admin_stop(f"{run.scenario_id} {out}")
                 return f"stopped: {run.scenario_id} {out}"
             if st.ambiguous_activation(run.scenario_id):
                 self._stop(StopBatch(CRITICAL, run.scenario_id,
@@ -796,19 +797,67 @@ class Engine:
         except Exception:  # noqa: BLE001
             return "unknown (broker unreadable)"
 
+    # ---- Stage 3: evidence-based stop classification (plan rev. 4 §5.1) -------------------
+    EVIDENCE_FRESH_S = 60.0
+    EVIDENCE_SOURCE = "alpaca GET /v2/account, /v2/positions, /v2/orders?status=open&nested=true&limit=500"
+
+    def _classify_stop(self, requested: str):
+        """(final severity, category, evidence). Category A ONLY with fresh, complete evidence of 0
+        positions and 0 open orders read now; everything else is B. Final severity is CRITICAL
+        unless the site requested ACTION_REQUIRED AND the category is A. Read-only; no mutation."""
+        a = self.x.alpaca
+        evd = {"complete": False, "positions": None, "open_orders": None, "account": None,
+               "read_started": self.x.now().isoformat(), "read_completed": None, "source": self.EVIDENCE_SOURCE,
+               "reason": ""}
+        t0 = time.monotonic()
+        try:
+            acct = a.verify_account()                       # the account guard must pass in THIS invocation
+            if not (hasattr(a, "positions_strict") and hasattr(a, "open_orders_strict")):
+                raise AlpacaReadError("strict broker reads unavailable")
+            pos, orders = a.positions_strict(), a.open_orders_strict()
+            elapsed = time.monotonic() - t0
+            evd.update(positions=len(pos), open_orders=count_orders(orders), account=(acct or {}).get("account"),
+                       read_completed=self.x.now().isoformat())
+            if elapsed > self.EVIDENCE_FRESH_S:
+                evd["reason"] = f"stale: reads took {elapsed:.0f} s"
+            else:
+                evd["complete"] = True
+        except (AccountGuardError, AlpacaReadError) as exc:
+            evd["reason"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+        category = "A" if (evd["complete"] and evd["positions"] == 0 and evd["open_orders"] == 0) else "B"
+        severity = ACTION_REQUIRED if (requested == ACTION_REQUIRED and category == "A") else CRITICAL
+        return severity, category, evd
+
+    @staticmethod
+    def _evidence_line(evd: dict) -> str:
+        if evd.get("complete"):
+            return (f"{evd['positions']} position(s), {evd['open_orders']} open order(s) "
+                    f"(read {evd['read_completed']})")
+        return f"unknown - {evd.get('reason') or 'no complete evidence'}"
+
+    def _admin_stop(self, reason: str) -> None:
+        """Administrative stop (expiry, session limit): classified like every other stop; it is
+        ACTION_REQUIRED only with fresh Category A evidence, otherwise CRITICAL."""
+        self._stop(StopBatch(ACTION_REQUIRED, "-", reason, True, ""))
+
     def _stop(self, sb: StopBatch) -> None:
         st = self.x.state
+        severity, category, evd = self._classify_stop(sb.severity)
         extra = {}
         imp = getattr(st, "implied_stop", None)
         if imp and not any(e.get("kind") == "batch_stopped" and e.get("stop_of") == imp["event_id"]
                            for e in st.events):
             extra["stop_of"] = imp["event_id"]         # same condition as the implied-stop event
-        ev = st.append("batch_stopped", reason=f"{sb.scenario}: {sb.what}", severity=sb.severity,
+        ev = st.append("batch_stopped", reason=f"{sb.scenario}: {sb.what}", severity=severity,
+                       requested_severity=sb.severity, category=category, evidence=evd,
                        scenario_id=sb.scenario, **extra)
-        self._alert(ev, Message(severity=sb.severity, batch_id=self.m.batch_id, scenario_id=sb.scenario,
-                                what=sb.what, safely_stopped=sb.safe, broker_state=sb.broker,
+        broker = self._evidence_line(evd) + (f"; at the stop: {sb.broker}" if sb.broker else "")
+        self._alert(ev, Message(severity=severity, batch_id=self.m.batch_id, scenario_id=sb.scenario,
+                                what=sb.what, safely_stopped=sb.safe if severity == CRITICAL else True,
+                                broker_state=broker,
                                 action_required=("Check the position in Alpaca now; follow "
                                                  "claude/t1-operator-recovery-instructions-2026-11-27.md"
-                                                 if sb.severity == CRITICAL else
-                                                 "Review the evidence; the batch is stopped and safe"),
+                                                 if severity == CRITICAL else
+                                                 "Review the evidence; the broker was read flat and the batch "
+                                                 "is stopped"),
                                 evidence_ref=f"run-state log + evidence for {self.m.batch_id}/{sb.scenario}"))

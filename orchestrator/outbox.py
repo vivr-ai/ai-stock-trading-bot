@@ -126,7 +126,7 @@ def derive_conditions(batch_id: str, events: List[dict]) -> List[Condition]:
                 continue
             cid = f"{batch_id}:{eid}"
             r4_first[key] = cid
-            conds[cid] = Condition(cid, eid, k, ",".join(ev.get("scenarios") or []), "CRITICAL", None,
+            conds[cid] = Condition(cid, eid, k, ",".join(ev.get("scenarios") or []), "CRITICAL", "B",
                                    f"orchestrator restarted with activated scenario(s) {ev.get('scenarios')} "
                                    "not finished; test controls may still be armed", repeats_each_invocation=True)
             by_event[eid] = cid
@@ -134,20 +134,24 @@ def derive_conditions(batch_id: str, events: List[dict]) -> List[Condition]:
             target = ev.get("stop_of")
             if target and target in by_event:
                 c = conds[by_event[target]]
-                c.severity = ev.get("severity") or c.severity            # the stop site's own record
-                if ev.get("category"):
-                    c.category = ev.get("category")
+                sev, cat = ev.get("severity"), ev.get("category")
+                if sev == "ACTION_REQUIRED" and cat == "A":
+                    c.severity, c.category = sev, cat          # the stop's own, evidence-based record
+                else:
+                    c.severity, c.category = "CRITICAL", (cat if cat in ("A", "B") else "B")
                 c.what = ev.get("reason") or c.what
                 by_event[eid] = c.condition_id
                 continue
             cid = f"{batch_id}:{eid}"
-            conds[cid] = Condition(cid, eid, k, str(ev.get("scenario_id") or "-"),
-                                   ev.get("severity") or "CRITICAL", ev.get("category"),
-                                   ev.get("reason") or "batch stopped")
+            sev, cat = ev.get("severity"), ev.get("category")
+            if sev not in ("CRITICAL", "ACTION_REQUIRED") or (sev == "ACTION_REQUIRED" and cat != "A"):
+                sev = "CRITICAL"                       # missing/unknown, or not shown flat: Category B
+            conds[cid] = Condition(cid, eid, k, str(ev.get("scenario_id") or "-"), sev,
+                                   cat if cat in ("A", "B") else "B", ev.get("reason") or "batch stopped")
             by_event[eid] = cid
         elif is_implied_stop(ev):
             cid = f"{batch_id}:{eid}"
-            conds[cid] = Condition(cid, eid, k, str(ev.get("scenario_id") or "-"), "CRITICAL", None,
+            conds[cid] = Condition(cid, eid, k, str(ev.get("scenario_id") or "-"), "CRITICAL", "B",
                                    f"{k} recorded for {ev.get('scenario_id') or '-'}"
                                    + (f" ({ev.get('reason') or ev.get('outcome') or ev.get('result')})"
                                       if (ev.get('reason') or ev.get('outcome') or ev.get('result')) else ""))
@@ -192,12 +196,12 @@ def _norm(value) -> str:
     return "unknown"
 
 
-def deliver(notifier, msg, channels: Iterable[str], ref: str) -> Dict[str, str]:
+def deliver(notifier, msg, channels: Iterable[str], ref: str, silent: bool = False) -> Dict[str, str]:
     """Per-channel status. Uses Notifier.send_channels when present; minimal test notifiers that
     only offer report()/hc_fail() are mapped conservatively (anything unclear is 'unknown')."""
     channels = list(channels)
     if hasattr(notifier, "send_channels"):
-        res = notifier.send_channels(msg, channels, ref=ref)
+        res = notifier.send_channels(msg, channels, ref=ref, silent=silent)
         return {ch: _norm(res.get(ch)) for ch in channels}
     out: Dict[str, str] = {}
     for ch in channels:
@@ -215,7 +219,13 @@ def deliver(notifier, msg, channels: Iterable[str], ref: str) -> Dict[str, str]:
 
 
 def channels_for(severity: str) -> Tuple[str, ...]:
+    """Routes (plan rev. 4 §5.2): CRITICAL -> Telegram with sound + Healthchecks /fail;
+    ACTION_REQUIRED (only ever Category A) -> Telegram only, silent."""
     return CHANNELS_CRITICAL if severity == "CRITICAL" else CHANNELS_DEFAULT
+
+
+def is_silent(severity: str) -> bool:
+    return severity == "ACTION_REQUIRED"
 
 
 # ---- the outbox -------------------------------------------------------------------------------
@@ -287,7 +297,7 @@ class Outbox:
         channels = channels_for(c.severity)
         self._intent(c, purpose, 1, channels, message)
         self._attempted_now.add(nid)
-        res = deliver(notifier, make_msg(message), channels, ref=f"{nid} attempt 1")
+        res = deliver(notifier, make_msg(message), channels, ref=f"{nid} attempt 1", silent=is_silent(c.severity))
         self._results(nid, 1, res)
         return res
 
@@ -311,7 +321,8 @@ class Outbox:
                 self.j.append(dict(intent, attempt=attempt, channels=pend, t=self._clock().isoformat(),
                                    invocation_id=self.inv))
             self._attempted_now.add(nid)
-            res = deliver(notifier, make_msg(intent["message"]), pend, ref=f"{nid} attempt {attempt}")
+            res = deliver(notifier, make_msg(intent["message"]), pend, ref=f"{nid} attempt {attempt}",
+                          silent=is_silent(intent.get("severity", "CRITICAL")))
             self._results(nid, attempt, res)
             done[nid] = res
         return done

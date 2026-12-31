@@ -1,13 +1,14 @@
 """Exception-only notifications (adapter only; NOT configured or activated).
 
-Severity policy (reviewer, 30 Dec):
-  CRITICAL         potential broker exposure, unprotected position, duplicate
-                   sell, unknown broker state, failed cleanup with unresolved
-                   exposure -> immediate Telegram + Healthchecks /fail.
-  ACTION_REQUIRED  test failed or blocked, but the system is confirmed flat,
-                   paused and safe -> queued; delivered at the next reasonable
-                   waking time (07:00-21:00 Australia/Brisbane).
+Severity policy (plan rev. 4 §5.2, operator decisions D3/D4):
+  CRITICAL         any stop not shown to be flat by fresh, complete broker evidence, and every
+                   stop the site itself declares CRITICAL -> Telegram WITH sound + Healthchecks
+                   /fail, immediately, at any hour.
+  ACTION_REQUIRED  only Category A (fresh, complete evidence of 0 positions and 0 open orders)
+                   -> Telegram SILENT (disable_notification), immediately; no Healthchecks /fail.
+                   (The former in-memory "waking hours" queue lost overnight alerts; removed.)
   PASS             no notification; the evidence report is saved.
+"Accepted" by a provider never means a person heard or read the alert.
 
 Healthchecks (dead-man): /start when a run begins, a plain ping on progress
 and at the end, /fail with a reason on CRITICAL. If the orchestrator dies or
@@ -24,14 +25,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, time, timezone
+from datetime import datetime, timezone
 from typing import Callable, Dict, Iterable, List, Optional
-from zoneinfo import ZoneInfo
-
 logger = logging.getLogger(__name__)
 CRITICAL, ACTION_REQUIRED, PASS = "CRITICAL", "ACTION_REQUIRED", "PASS"
-BRISBANE = ZoneInfo("Australia/Brisbane")
-WAKING = (time(7, 0), time(21, 0))
 
 
 @dataclass
@@ -74,19 +71,20 @@ class Notifier:
         self._post = post
         self._now = now
         self.sent: List[Message] = []
-        self.queued: List[Message] = []
 
     # ---- Stage 2: per-channel delivery with honest statuses ---------------------------
-    def send_channels(self, msg: Message, channels: Iterable[str], ref: str = "") -> Dict[str, str]:
+    def send_channels(self, msg: Message, channels: Iterable[str], ref: str = "",
+                      silent: bool = False) -> Dict[str, str]:
         """Deliver on the named channels now (no queue). Status per channel:
-        accepted (provider took it - NOT proof a person saw it) / failed / unknown / not_attempted."""
+        accepted (provider took it - NOT proof a person saw it) / failed / unknown / not_attempted.
+        silent=True asks Telegram for no sound (disable_notification); it only removes the sound."""
         self.sent.append(msg)
         out: Dict[str, str] = {}
         for ch in channels:
             if not self.enabled:
                 out[ch] = "not_attempted"
             elif ch == "telegram":
-                out[ch] = self._telegram_status(msg.text(ref))
+                out[ch] = self._telegram_status(msg.text(ref), silent=silent)
             elif ch == "healthchecks":
                 out[ch] = self._hc_status("/fail", f"{msg.scenario_id}: {msg.what}".encode()[:1000])
             else:
@@ -114,11 +112,14 @@ class Notifier:
             return "unknown"
         return "accepted" if st == 200 else "failed"
 
-    def _telegram_status(self, text: str) -> str:
+    def _telegram_status(self, text: str, silent: bool = False) -> str:
         if not (self._tg_token and self._tg_chat):
             return "not_attempted"
         url = f"https://api.telegram.org/bot{self._tg_token}/sendMessage"
-        body = urllib.parse.urlencode({"chat_id": self._tg_chat, "text": text}).encode()
+        fields = {"chat_id": self._tg_chat, "text": text}
+        if silent:
+            fields["disable_notification"] = "true"
+        body = urllib.parse.urlencode(fields).encode()
         return self._status_of(lambda: self._post(url, body), "Telegram send")
 
     def _hc_status(self, suffix: str, body: bytes) -> str:
@@ -128,51 +129,25 @@ class Notifier:
 
     # ---- policy -------------------------------------------------------------------
     def report(self, msg: Message) -> str:
-        """Returns what was done: 'sent', 'queued', 'skipped' (PASS) or 'disabled'."""
+        """Immediate delivery by severity (no queue). Returns 'skipped' (PASS), 'disabled',
+        'sent' (Telegram accepted) or 'fallback' (Telegram not accepted)."""
         if msg.severity == PASS:
             return "skipped"
-        if msg.severity == ACTION_REQUIRED and not self._waking():
-            self.queued.append(msg)
-            return "queued"
-        return self._deliver(msg)
+        if not self.enabled:
+            self.sent.append(msg)
+            logger.warning("NOTIFY (disabled) %s %s/%s: %s", msg.severity, msg.batch_id, msg.scenario_id, msg.what)
+            return "disabled"
+        channels = ["telegram", "healthchecks"] if msg.severity == CRITICAL else ["telegram"]
+        res = self.send_channels(msg, channels, silent=msg.severity != CRITICAL)
+        return "sent" if res.get("telegram") == "accepted" else "fallback"
 
-    def critical(self, msg: Message) -> dict:
-        """CRITICAL on both channels. Returns what was ACTUALLY delivered; disabled or
-        unconfigured channels count as not delivered."""
-        self.sent.append(msg)
+    def critical(self, msg: Message) -> Dict[str, str]:
+        """CRITICAL on both channels; per-channel status (accepted / failed / unknown / not_attempted)."""
+        res = self.send_channels(msg, ["telegram", "healthchecks"])
         if not self.enabled:
             logger.critical("NOTIFY (disabled - NOT delivered) CRITICAL %s/%s: %s", msg.batch_id, msg.scenario_id,
                             msg.what)
-            return {"telegram": False, "healthchecks": False}
-        tg = self._telegram(msg.text())
-        hc = self.hc_fail(f"{msg.scenario_id}: {msg.what}")
-        return {"telegram": tg, "healthchecks": hc}
-
-    def flush_queue(self) -> int:
-        if not self._waking():
-            return 0
-        n = 0
-        while self.queued:
-            self._deliver(self.queued.pop(0))
-            n += 1
-        return n
-
-    def _waking(self) -> bool:
-        local = self._now().astimezone(BRISBANE).time()
-        return WAKING[0] <= local < WAKING[1]
-
-    def _deliver(self, msg: Message) -> str:
-        self.sent.append(msg)
-        if not self.enabled:
-            logger.warning("NOTIFY (disabled) %s %s/%s: %s", msg.severity, msg.batch_id, msg.scenario_id, msg.what)
-            return "disabled"
-        ok = self._telegram(msg.text())
-        if msg.severity == CRITICAL:
-            self.hc_fail(f"{msg.scenario_id}: {msg.what}")
-        if not ok:
-            # Telegram down: Healthchecks /fail is the independent fallback channel.
-            self.hc_fail(f"telegram failed; {msg.severity} {msg.scenario_id}: {msg.what}")
-        return "sent" if ok else "fallback"
+        return res
 
     def _telegram(self, text: str) -> bool:
         if not (self._tg_token and self._tg_chat):
