@@ -38,8 +38,8 @@ def built(work):
 
 @pytest.fixture
 def dirs(tmp_path):
-    state, work = tmp_path / "state", tmp_path / "work"
-    state.mkdir()
+    from tests.orchestrator.volume_fixture import volume_state_dir
+    state, work = volume_state_dir(tmp_path), tmp_path / "work"      # Stage 1a: a validated test volume
     work.mkdir()
     return state, work
 
@@ -120,10 +120,10 @@ def test_lock_acquisition_failure_is_fatal_and_reads_nothing(tmp_path):
 def test_runner_lock_failure_exit_code_without_building_deps(tmp_path):
     from orchestrator.runner import run_locked
     from tests.orchestrator.test_recovery_gate import _m
-    state = tmp_path / "state"
-    state.mkdir()
+    from tests.orchestrator.volume_fixture import check_for_state_dir, volume_state_dir
+    state = volume_state_dir(tmp_path)
     (state / LOCK_NAME).mkdir()
-    code, msg = run_locked(str(state), _m(), lambda st, lk: pytest.fail("deps must not be built"))
+    code, msg = run_locked(check_for_state_dir(state), _m(), lambda st, lk: pytest.fail("deps must not be built"))
     assert code == EXIT_STATE and "lock" in msg
 
 
@@ -132,15 +132,15 @@ def test_stale_or_corrupt_run_state_is_fatal_without_building_deps(tmp_path, con
     from orchestrator.runner import run_locked
     from orchestrator.runstate import RunState
     from tests.orchestrator.test_recovery_gate import _m
+    from tests.orchestrator.volume_fixture import check_for_state_dir, volume_state_dir
     m = _m()
-    state = tmp_path / "state"
-    state.mkdir()
+    state = volume_state_dir(tmp_path)
     p = state / f"{m.batch_id}.jsonl"
     if content == "wrong-manifest":
         RunState(str(p), m.batch_id, "0" * 64).append("preflight_ok", scenario_id="T6")   # another manifest
     else:
         p.write_text(content + '{"kind": "x"}\n')
-    code, msg = run_locked(str(state), m, lambda st, lk: pytest.fail("deps must not be built"))
+    code, msg = run_locked(check_for_state_dir(state), m, lambda st, lk: pytest.fail("deps must not be built"))
     assert code == EXIT_STATE and "unreadable" in msg
 
 
@@ -163,8 +163,9 @@ def test_runner_refuses_deps_without_the_held_lock(tmp_path):
     from orchestrator.runner import EXIT_REFUSED, run_locked
     from tests.orchestrator.test_engine import World
     from tests.orchestrator.test_recovery_gate import _m
+    from tests.orchestrator.volume_fixture import storage_check
     w = World()
-    code, _ = run_locked(str(tmp_path / "s"), _m(),
+    code, _ = run_locked(storage_check(tmp_path)[0], _m(),
                          lambda st, lk: E.Deps(alpaca=w, db=w, railway=w, notifier=w, state=st, now=w.now,
                                                sleep=w.sleep, lock=None))
     assert code == EXIT_REFUSED and w.writes == []

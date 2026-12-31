@@ -169,13 +169,13 @@ def test_torn_activation_result_line_halts(tmp_path, stub_verify):
 
 def test_unacknowledged_corruption_in_the_middle_is_fatal_and_notified(tmp_path, stub_verify, capsys):
     w, m = World(), _m()
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
+    from tests.orchestrator.volume_fixture import check_for_state_dir, volume_state_dir
+    state_dir = volume_state_dir(tmp_path)
     p = state_dir / f"{m.batch_id}.jsonl"
     _seed(p, m, w, STAGES["during_entry"])
     p.write_text("garbage\n" + p.read_text())
     sent = []
-    code, msg = run_locked(str(state_dir), m, lambda st, lk: pytest.fail("deps must not be built"),
+    code, msg = run_locked(check_for_state_dir(state_dir), m, lambda st, lk: pytest.fail("deps must not be built"),
                            fatal_notify=lambda what: sent.append(what) or {"telegram": True, "healthchecks": True})
     assert code == 6 and "unreadable" in msg and sent and w.writes == []
     assert "FATAL CRITICAL" in capsys.readouterr().err
@@ -220,15 +220,15 @@ def test_definite_rejection_records_not_run_so_it_is_terminal(tmp_path, stub_ver
 
 def test_disabled_notifier_is_not_treated_as_delivered_and_runner_exits_nonzero(tmp_path, stub_verify, capsys):
     w, m = World(), _m()
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
+    from tests.orchestrator.volume_fixture import check_for_state_dir, volume_state_dir
+    state_dir = volume_state_dir(tmp_path)
     _seed(state_dir / f"{m.batch_id}.jsonl", m, w, STAGES["during_entry"])
     disabled = Notifier("", "", "", enabled=False)
 
     def build(state, lock):
         return E.Deps(alpaca=w, db=w, railway=w, notifier=disabled, state=state, now=w.now, sleep=w.sleep,
                       lock=lock)
-    code, msg = run_locked(str(state_dir), m, build)
+    code, msg = run_locked(check_for_state_dir(state_dir), m, build)
     err = capsys.readouterr().err
     assert code == EXIT_RECOVERY_HALT and "FATAL CRITICAL" in err and "NO NOTIFICATION WAS DELIVERED" in err
     assert w.writes == []

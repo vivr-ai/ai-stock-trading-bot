@@ -40,8 +40,11 @@ class LockHeld(LockError):
 
 
 class ProcessLock:
-    def __init__(self, state_dir: str):
+    def __init__(self, state_dir: str, dir_fd: Optional[int] = None):
+        """dir_fd (Stage 1a): the validated state directory's descriptor. When given, the lock file
+        is opened relative to it (O_NOFOLLOW), never through the path string."""
         self.path = os.path.join(state_dir, LOCK_NAME)
+        self.dir_fd = dir_fd
         self._fd: Optional[int] = None
 
     @property
@@ -52,7 +55,11 @@ class ProcessLock:
         if self._fd is not None:
             return self
         try:
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+            if self.dir_fd is not None:
+                fd = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                             dir_fd=self.dir_fd)
+            else:
+                fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         except OSError as exc:
             raise LockError(f"cannot open lock file: {exc.strerror}") from None
         try:

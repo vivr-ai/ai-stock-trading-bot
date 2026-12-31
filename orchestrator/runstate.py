@@ -46,24 +46,46 @@ class ScenarioState:
 
 
 class RunState:
-    def __init__(self, path: str, batch_id: str, manifest_sha256: str, clock=None):
+    def __init__(self, path: str, batch_id: str, manifest_sha256: str, clock=None, dir_fd: Optional[int] = None):
+        """dir_fd (Stage 1a): when given, `path` is a bare file name opened relative to the validated
+        state directory descriptor (O_NOFOLLOW); no directory is ever created."""
         self.path = path
+        self.dir_fd = dir_fd
         self.batch_id = batch_id
         self.manifest_sha256 = manifest_sha256
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        if dir_fd is None:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        elif "/" in path:
+            raise RunStateError("with dir_fd the run-state path must be a bare file name")
         self.events: List[dict] = []
         self.torn_tail = False                 # True if the file ended with an incomplete line
         self.scenarios: Dict[str, ScenarioState] = {}
         self.batch_stopped: Optional[str] = None
         self._load()
 
-    # ---- persistence -------------------------------------------------------------------
+    # ---- file access (path or validated dir_fd) -------------------------------------------
+    def _exists(self) -> bool:
+        try:
+            os.stat(self.path, dir_fd=self.dir_fd, follow_symlinks=self.dir_fd is None)
+            return True
+        except FileNotFoundError:
+            return False
+
+    def _open(self, flags: int, mode: int = 0o600) -> int:
+        if self.dir_fd is not None:
+            return os.open(self.path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=self.dir_fd)
+        return os.open(self.path, flags, mode)
+
+    def _read_text(self) -> str:
+        fd = self._open(os.O_RDONLY)
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            return f.read()
+
     def _load(self) -> None:
-        if not os.path.exists(self.path):
+        if not self._exists():
             return
-        with open(self.path, encoding="utf-8") as f:
-            lines = f.read().split("\n")
+        lines = self._read_text().split("\n")
         last = max((i for i, l in enumerate(lines) if l.strip()), default=-1)
         for n, line in enumerate(lines):
             line = line.strip()
@@ -96,17 +118,21 @@ class RunState:
               "kind": kind, **data}
         line = json.dumps(ev, sort_keys=True, default=str)
         lead = ""
-        if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
-            with open(self.path, "rb") as rf:
-                rf.seek(-1, os.SEEK_END)
-                if rf.read(1) != b"\n":
-                    lead = "\n"               # never glue a new event onto a torn line
-                    ev["after_torn_record"] = True
-                    line = json.dumps(ev, sort_keys=True, default=str)
-        with open(self.path, "a", encoding="utf-8") as f:
-            f.write(lead + line + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        fd = self._open(os.O_RDWR | os.O_CREAT | os.O_APPEND)
+        try:
+            size = os.fstat(fd).st_size
+            if size > 0 and os.pread(fd, 1, size - 1) != b"\n":
+                lead = "\n"                   # never glue a new event onto a torn line
+                ev["after_torn_record"] = True
+                line = json.dumps(ev, sort_keys=True, default=str)
+            data = (lead + line + "\n").encode("utf-8")
+            view = memoryview(data)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         self._apply(ev)
         self.events.append(ev)
         return ev
@@ -158,18 +184,17 @@ class RunState:
 
     def disk_event_count(self) -> int:
         """Complete, parseable events currently in the file (a torn last line is not counted)."""
-        if not os.path.exists(self.path):
+        if not self._exists():
             return 0
         n = 0
-        with open(self.path, encoding="utf-8") as f:
-            for line in f.read().split("\n"):
-                if not line.strip():
-                    continue
-                try:
-                    json.loads(line)
-                    n += 1
-                except ValueError:
-                    pass
+        for line in self._read_text().split("\n"):
+            if not line.strip():
+                continue
+            try:
+                json.loads(line)
+                n += 1
+            except ValueError:
+                pass
         return n
 
     def unchanged_on_disk(self) -> bool:

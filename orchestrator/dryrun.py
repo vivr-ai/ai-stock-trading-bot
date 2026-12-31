@@ -74,6 +74,7 @@ class ReadOnlyRunState:
             # Reuse RunState's parser on an in-memory copy; RunState itself would makedirs.
             shadow = RunState.__new__(RunState)
             shadow.path, shadow.batch_id, shadow.manifest_sha256 = path, batch_id, manifest_sha256
+            shadow.dir_fd = None
             shadow.events, shadow.scenarios, shadow.batch_stopped, shadow.torn_tail = [], {}, None, False
             shadow._load()                                   # read-only: opens the file for reading
             self.events, self.scenarios, self.batch_stopped = shadow.events, shadow.scenarios, shadow.batch_stopped

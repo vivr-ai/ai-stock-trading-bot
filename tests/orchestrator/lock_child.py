@@ -92,6 +92,8 @@ def build(state, lock):
     return E.Deps(alpaca=w, db=w, railway=w, notifier=w, state=state, now=w.now, sleep=w.sleep, lock=lock)
 
 
-code, status = run_locked(STATE, manifest(), build)
+from tests.orchestrator.volume_fixture import check_for_state_dir  # noqa: E402
+
+code, status = run_locked(check_for_state_dir(STATE), manifest(), build)
 print(json.dumps({"code": code, "status": status}))
 sys.exit(code)
