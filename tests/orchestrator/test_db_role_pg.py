@@ -162,3 +162,35 @@ def test_verification_script_reports_the_expected_privileges(role_db):
     if version >= 150000:
         assert not create
     assert results["V7"] == [] and results["V8"] == []
+
+
+def test_verification_script_runs_to_the_end_before_the_role_exists(pg_url):
+    """Phase 4: the Gate B run happens BEFORE orchestrator_ro is created. Every check must run
+    (no aborted transaction), role-dependent values must be NULL/empty, and the role-independent
+    checks (V1, V9-V14, RLS in V4) must still return their data."""
+    url = db(pg_url, "orchro_prerole")
+    admin = psycopg2.connect(url)
+    admin.autocommit = True
+    try:
+        with admin.cursor() as cur:
+            cur.execute(new_schema())
+            cur.execute("SELECT count(*) FROM pg_roles WHERE rolname = 'orchestrator_ro'")
+            if cur.fetchone()[0]:                       # the cluster is shared: make the role absent here
+                cur.execute("DROP OWNED BY orchestrator_ro")
+                cur.execute("DROP ROLE orchestrator_ro")
+            results = {}
+            for label, stmt in statements(VERIFY_SQL):
+                cur.execute(stmt)                       # raises on the old script (role absent)
+                if label and stmt.lstrip().upper().startswith("SELECT"):
+                    results.setdefault(label, []).append(cur.fetchall())
+            cur.execute("ROLLBACK")
+    finally:
+        admin.close()
+    r = {k: v[0] for k, v in results.items()}
+    assert r["V0"] == [(False,)] and r["V2"] == [] and r["V3"] == []
+    v4 = {row[0]: row[1:] for row in r["V4"]}
+    assert set(granted_tables()) <= set(v4)                                 # tables listed, with RLS
+    assert all(all(x is None for x in row[:7]) for row in v4.values())       # privileges not evaluated
+    assert r["V5"] == [(0,)] and r["V6"] == [(None,) * 5] and r["V7"] == []
+    assert r["V1"] and r["V11"] and len(r["V13"]) == 11 and r["V14"]
+    assert results["V12"][0] and results["V12"][1]                          # both V12 queries ran
