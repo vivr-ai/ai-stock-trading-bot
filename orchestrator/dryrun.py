@@ -114,7 +114,7 @@ def dry_run(manifest_text: str, approved_sha256: Optional[str], env: Dict[str, s
             now: Optional[datetime] = None, adapters: Optional[dict] = None,
             state_path: Optional[str] = None) -> dict:
     """Returns a JSON-able report. 'ok' is False if any blocker was found."""
-    from .__main__ import REQUIRED, STAGING_PROJECT_ID       # single source of truth for names
+    from .__main__ import FORBIDDEN, REQUIRED, STAGING_PROJECT_ID       # single source of truth for names
     now = now or datetime.now(timezone.utc)
     rep: dict = {"mode": "DRY RUN (read-only)", "at": now.isoformat(), "blockers": [], "notes": []}
     B, N = rep["blockers"], rep["notes"]
@@ -147,6 +147,10 @@ def dry_run(manifest_text: str, approved_sha256: Optional[str], env: Dict[str, s
                      else "not set"}
     if missing:
         B.append(f"missing configuration: {missing}")
+    forbidden = [k for k in FORBIDDEN if env.get(k)]
+    rep["config"]["forbidden_present"] = forbidden
+    if forbidden:
+        B.append(f"full-access Alpaca key variables present (remove them): {forbidden}")
     pid = env.get("ORCH_STAGING_PROJECT_ID")
     if pid and pid != STAGING_PROJECT_ID:
         B.append("ORCH_STAGING_PROJECT_ID is not the staging project")

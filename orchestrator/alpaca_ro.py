@@ -7,10 +7,20 @@ scope, so the credential itself could write to the paper account if it were
 used by other code. See orchestrator/SECURITY.md (residual risk).
 
 All money/quantity values are returned as strings and compared as Decimal.
+
+Phase 5 (R3): the orchestrator authenticates with an Alpaca OAuth access token granted WITHOUT
+the `trading` scope (Alpaca: "Read-only endpoint access is assumed by default"), sent as
+`Authorization: Bearer`. That makes writes impossible at the broker, not only in this code.
+API-key headers remain only for tests and the legacy constructor; the CLI never uses them and
+refuses to start if key variables are present (no fallback to full-access keys).
+A network failure (DNS, TLS, timeout, reset, truncated body) is an AlpacaReadError, so every
+caller's "broker unreadable" path handles it; it never escapes as a raw exception.
 """
 from __future__ import annotations
 
+import http.client
 import json
+import socket
 import ssl
 import urllib.error
 import urllib.parse
@@ -64,12 +74,19 @@ def _default_ssl() -> ssl.SSLContext:
 class AlpacaReadOnly:
     """Opener is injectable for tests: opener(url, headers) -> (status, body_text)."""
 
-    def __init__(self, key: str, secret: str, expected_suffix: str = "N70Z",
+    def __init__(self, key: str = "", secret: str = "", expected_suffix: str = "N70Z",
                  opener: Optional[Callable[[str, Dict[str, str]], Tuple[int, str]]] = None,
-                 timeout_s: float = 20.0):
-        if not key or not secret:
-            raise AlpacaReadError("missing staging paper credentials")
-        self._headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
+                 timeout_s: float = 20.0, bearer_token: str = ""):
+        if bearer_token:
+            if key or secret:
+                raise AlpacaReadError("give either an OAuth token or API keys, never both")
+            self._headers = {"Authorization": f"Bearer {bearer_token}"}
+            self.auth_mode = "oauth"
+        else:
+            if not key or not secret:
+                raise AlpacaReadError("missing staging paper credentials")
+            self._headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
+            self.auth_mode = "api_key"
         self.expected_suffix = expected_suffix
         self._opener = opener or self._urllib_get
         self._timeout = timeout_s
@@ -84,6 +101,9 @@ class AlpacaReadOnly:
                 return r.status, r.read().decode()
         except urllib.error.HTTPError as e:
             return e.code, ""
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError,
+                http.client.HTTPException, UnicodeDecodeError) as e:
+            raise AlpacaReadError(f"broker unreachable or response unreadable ({type(e).__name__})") from None
 
     def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
         if not path.startswith("/v2/"):

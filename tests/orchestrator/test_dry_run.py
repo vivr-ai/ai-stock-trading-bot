@@ -18,7 +18,7 @@ from tests.orchestrator.test_engine import START, World
 
 STAGING = "19062fd5-a8e4-474f-9df7-f5828b6db59b"
 SAFE_ENV = {"RAILWAY_TOKEN": "fixture", "ORCH_STAGING_PROJECT_ID": STAGING, "ORCH_STAGING_ENV_ID": "e",
-            "ORCH_BOT_SERVICE_ID": "s", "ALPACA_API_KEY": "fixture", "ALPACA_SECRET_KEY": "fixture",
+            "ORCH_BOT_SERVICE_ID": "s", "ALPACA_OAUTH_TOKEN": "fixture",
             "DATABASE_URL_READONLY": "fixture", "ORCH_STATE_DIR": "/nonexistent",
             "ORCH_VOLUME_ROOT": "/nonexistent-volume", "ORCH_VOLUME_ID": "fixture"}
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

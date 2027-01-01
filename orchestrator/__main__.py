@@ -32,9 +32,11 @@ import sys
 from . import manifest as mf
 
 REQUIRED = ("RAILWAY_TOKEN", "ORCH_STAGING_PROJECT_ID", "ORCH_STAGING_ENV_ID", "ORCH_BOT_SERVICE_ID",
-            "ALPACA_API_KEY", "ALPACA_SECRET_KEY", "DATABASE_URL_READONLY", "ORCH_STATE_DIR",
+            "ALPACA_OAUTH_TOKEN", "DATABASE_URL_READONLY", "ORCH_STATE_DIR",
             "ORCH_VOLUME_ROOT", "ORCH_VOLUME_ID")
 STAGING_PROJECT_ID = "19062fd5-a8e4-474f-9df7-f5828b6db59b"     # hard guard; production is 465228b8-...
+# Phase 5 (R3): full-access Alpaca key variables must not exist in the orchestrator's environment.
+FORBIDDEN = ("ALPACA_API_KEY", "ALPACA_SECRET_KEY", "APCA_API_KEY_ID", "APCA_API_SECRET_KEY")
 
 
 def main(argv=None) -> int:
@@ -134,6 +136,11 @@ def _run(text: str, sha: str) -> int:
     if missing:
         print(f"REFUSED: missing variables {missing}")
         return 2
+    present = [k for k in FORBIDDEN if os.environ.get(k)]
+    if present:
+        print(f"REFUSED: full-access Alpaca key variables {present} are set; the orchestrator uses only the "
+              "read-only OAuth token (ALPACA_OAUTH_TOKEN). Remove them.")
+        return 2
     if os.environ["ORCH_STAGING_PROJECT_ID"] != STAGING_PROJECT_ID:
         print("REFUSED: not the staging project")
         return 2
@@ -151,7 +158,7 @@ def _run(text: str, sha: str) -> int:
     def build_deps(state, lock):
         # Called by run_locked ONLY after the process lock is held and the run state is read.
         return Deps(
-            alpaca=AlpacaReadOnly(os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"], m.account_suffix),
+            alpaca=AlpacaReadOnly(expected_suffix=m.account_suffix, bearer_token=os.environ["ALPACA_OAUTH_TOKEN"]),
             db=StagingDbReader(os.environ["DATABASE_URL_READONLY"]),
             railway=RailwayStaging(os.environ["RAILWAY_TOKEN"],
                                    Target(os.environ["ORCH_STAGING_PROJECT_ID"], os.environ["ORCH_STAGING_ENV_ID"],
