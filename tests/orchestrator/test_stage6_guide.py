@@ -52,7 +52,7 @@ def test_guide_covers_manual_clear_r4_category_b_pause_and_closure():
 
 def test_guide_exit_code_table_matches_the_runner():
     rows = dict(re.findall(r"^\| (\d) \| ([^|]+)\|", GUIDE, flags=re.M))
-    assert set(rows) == {"0", "3", "4", "5", "6", "7", "8"}
+    assert set(rows) == {"0", "1", "2", "3", "4", "5", "6", "7", "8"}      # Phase 3D: 1 and 2 added; no 9
     assert (RN.EXIT_OK, RN.EXIT_REFUSED, RN.EXIT_RECOVERY_HALT, RN.EXIT_LOCK_HELD, RN.EXIT_STATE, RN.EXIT_STORAGE,
             RN.EXIT_STOPPED, RN.EXIT_CLOSED) == (0, 3, 4, 5, 6, 7, 8, 0)
     assert "closed" in rows["0"] and "stopped and not closed" in rows["8"]
@@ -82,4 +82,5 @@ def test_every_alert_and_banner_names_the_guide(tmp_path, stub_verify, capsys):
     assert inspect.getsource(CLI._run).count("{RECOVERY_GUIDE}") == 2           # fatal + emergency alerts
     RN.storage_failure(StorageError("device", "x"), None)
     assert RECOVERY_GUIDE in capsys.readouterr().err
-    assert "Follow {RECOVERY_GUIDE} (section E)." in inspect.getsource(RN._run_with_storage)
+    assert "Follow {RECOVERY_GUIDE} (section E)." in inspect.getsource(RN.r4_banner)
+    assert "r4_banner(exc)" in inspect.getsource(RN._run_with_storage)

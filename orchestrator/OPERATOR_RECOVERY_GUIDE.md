@@ -56,8 +56,10 @@ progress (see F):
 **You see:** a CRITICAL alert saying an activated scenario has no recorded result, or the
 run-state file ends with a torn record. Test controls **may still be armed**.
 
-**What the orchestrator does:** nothing else. It makes no broker, Railway or database call, writes
-no variable, and repeats the CRITICAL alert on every run until the batch is closed (I).
+**What the orchestrator does:** it records a `recovery_halt` event in its run state and the alert
+in its notification journal. Nothing else: it makes no broker, Railway or database call, writes
+no variable, marks no outcome, and repeats the CRITICAL alert on every run until the batch is
+closed (I).
 
 **What you do:**
 1. Treat it as Category B (F): broker first, then the three variables.
@@ -101,12 +103,23 @@ batch with `close-batch`.
 | Code | Meaning | Unresolved? |
 |---|---|---|
 | 0 | Normal, idle, batch complete, or a validly **closed** batch | No |
-| 3 | Refused (configuration or a command refusal); nothing written | Fix the input |
+| 1 | `--dry-run` found a problem (dry run only), or an unexpected program error | Read the output |
+| 2 | The run refused to start: configuration (`ORCH_LIVE`, missing variables, not the staging project, no `--approved-sha256`); nothing read | Fix the configuration |
+| 3 | A command refused (`init-volume`, `close-batch`, `ack-alert`, manifest check); nothing written | Fix the input |
 | 4 | R4 recovery halt (E) | **Yes**: CRITICAL repeats |
 | 5 | Another orchestrator process holds the lock; this run did nothing | Usually no |
 | 6 | Run state unreadable; CRITICAL | **Yes** |
 | 7 | Storage check failed; nothing read, written or called; CRITICAL | **Yes** |
 | 8 | Batch **stopped and not closed** | **Yes**, until `close-batch` |
+
+Exit code 9 is **not used**. A closed batch exits 0 (decision D6).
+
+**Exit 6 (run state unreadable):** the CRITICAL alert repeats on every run while the file stays
+unreadable. `close-batch` cannot run on it (it needs a readable run state), and the file must not
+be edited. Do the Category B checks (F), then stop the orchestrator's schedule or point it at a new
+batch id (J); the alerts stop when no run uses this batch. If the file becomes readable again (for
+example, a wrong approved hash was corrected), the repeats stop by themselves; a delivery that had
+failed is still retried until a provider accepts it.
 
 While any CRITICAL condition is open, the orchestrator sends no "healthy" ping, so Healthchecks
 stays down. Whether Railway treats non-zero exits as failures, or retries them, is not yet

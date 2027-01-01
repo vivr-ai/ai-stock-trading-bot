@@ -132,7 +132,14 @@ class Engine:
 
     @staticmethod
     def _make_msg(d: dict) -> Message:
-        return Message(**{k: d[k] for k in Message.__dataclass_fields__})
+        """Rebuild a journalled message for a retry. Phase 3D: a record missing fields (written by
+        an older runner) is completed with safe CRITICAL defaults instead of raising, which used
+        to abort the whole outbox cycle (no retries, no CRITICAL repeats) on every later run."""
+        d = d if isinstance(d, dict) else {}
+        defaults = {"severity": CRITICAL, "batch_id": "-", "scenario_id": "-",
+                    "what": "(alert text not recorded)", "safely_stopped": False, "broker_state": "not checked",
+                    "action_required": f"Follow {RECOVERY_GUIDE}", "evidence_ref": "notification journal"}
+        return Message(**{k: d.get(k, defaults.get(k)) for k in Message.__dataclass_fields__})
 
     def _critical_open(self) -> bool:
         """True while any open condition is CRITICAL: no success ping may be sent (§5.2)."""

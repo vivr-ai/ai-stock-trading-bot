@@ -9,8 +9,9 @@
   4. engine.run_today(), which starts with the R4 recovery gate.
 
 Exit codes (used by __main__; plan rev. 4 §6.2, operator decision D6):
-  0 ok / idle / batch complete, and a VALIDLY CLOSED batch (D6: closed = 0)
-  3 refused (configuration)       5 lock held by another process (nothing read, no ping)
+  0 ok / idle / batch complete, and a VALIDLY CLOSED batch (D6: closed = 0; exit 9 is NOT used)
+  3 refused (engine wiring)       5 lock held by another process (nothing read, no ping)
+  (__main__ adds: 1 dry-run not OK; 2 run refused at start-up configuration; 3 command refusals)
   4 R4 recovery halt (CRITICAL; human review required)            6 run state unreadable / lock error
   7 storage validation failed (CRITICAL; nothing read, written or called)
   8 batch stopped and not closed (a recorded or implied stop; the cadence applies; human action
@@ -92,8 +93,10 @@ def _run_with_storage(storage: ValidatedStorage, m: Manifest, build_deps, fatal_
         except RunStateError as exc:
             # Unreadable state may hide an activation: treat as CRITICAL, never as "unstarted".
             delivered = _journalled_fatal(storage.state_fd, m, f"run state unreadable: {exc}", fatal_notify)
-            print(f"FATAL CRITICAL - run state unreadable ({exc}); nothing was done. "
-                  f"Provider acceptance: {delivered}", file=sys.stderr, flush=True)
+            print(f"FATAL CRITICAL - run state unreadable ({exc}). The run state was not changed; the alert "
+                  "was recorded in the notification journal; no Railway, broker or database call was made "
+                  f"and no scenario ran. Provider acceptance: {delivered}\n"
+                  f"  Follow {RECOVERY_GUIDE} (section H, exit 6).", file=sys.stderr, flush=True)
             return EXIT_STATE, f"FATAL: run state unreadable: {exc}"
         deps = build_deps(state, lock)
         if deps.lock is not lock:
@@ -107,17 +110,30 @@ def _run_with_storage(storage: ValidatedStorage, m: Manifest, build_deps, fatal_
                 return EXIT_STOPPED, status
             return EXIT_OK, status
         except IncompleteActivationHalt as exc:
-            banner = ("FATAL CRITICAL - ORCHESTRATOR RECOVERY HALT\n"
-                      f"  {exc}\n"
-                      "  Test controls may still be armed. Nothing was written. Human review required.\n"
-                      f"  Follow {RECOVERY_GUIDE} (section E).")
-            if not any(exc.delivered.values()):
-                banner += "\n  NO NOTIFICATION WAS DELIVERED (notifications not configured or failed)."
+            banner = r4_banner(exc)
             print(banner, file=sys.stderr, flush=True)
             logger.critical(banner)
             return EXIT_RECOVERY_HALT, str(exc)
     finally:
         lock.release()
+
+
+def r4_banner(exc: IncompleteActivationHalt) -> str:
+    """Phase 3D: say exactly what was recorded and what was not done (the recovery gate appends a
+    recovery_halt event and journals the alert before it halts)."""
+    recorded = ("A recovery_halt event was recorded in the run state, and the alert in the notification "
+                "journal." if exc.recorded else
+                "Recording the recovery_halt event FAILED; the run state may not show this halt.")
+    banner = ("FATAL CRITICAL - ORCHESTRATOR RECOVERY HALT\n"
+              f"  {exc}\n"
+              f"  {recorded}\n"
+              "  Nothing else was done: no Railway variable, broker order or database was touched, no outcome "
+              "was marked and no scenario ran.\n"
+              "  Test controls may still be armed. Human review required.\n"
+              f"  Follow {RECOVERY_GUIDE} (section E).")
+    if not any(exc.delivered.values()):
+        banner += "\n  NO NOTIFICATION WAS DELIVERED (notifications not configured or failed)."
+    return banner
 
 
 def _journalled_fatal(state_fd: int, m: Manifest, what: str, fatal_notify) -> dict:
@@ -127,7 +143,8 @@ def _journalled_fatal(state_fd: int, m: Manifest, what: str, fatal_notify) -> di
     import hashlib
     import uuid
 
-    from .outbox import Condition, JsonlJournal, Outbox
+    from .notify import CRITICAL, Message
+    from .outbox import Condition, JsonlJournal, Outbox, message_dict
 
     try:
         fd = os.open(f"{m.batch_id}.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=state_fd)
@@ -142,7 +159,11 @@ def _journalled_fatal(state_fd: int, m: Manifest, what: str, fatal_notify) -> di
     try:
         purpose = "initial" if not ob.has_intent(f"{c.condition_id}:initial") else f"repeat:{ob.inv}"
         nid = f"{c.condition_id}:{purpose}"
-        ob._intent(c, purpose, 1, ("telegram", "healthchecks"), {"what": what})
+        # Phase 3D: a COMPLETE message, so a later retry by the engine can rebuild it.
+        ob._intent(c, purpose, 1, ("telegram", "healthchecks"), message_dict(Message(
+            CRITICAL, m.batch_id, "-", what, False, "not checked (run state unreadable)",
+            f"Check Alpaca and all three staging test variables now; follow {RECOVERY_GUIDE} (section H, exit 6)",
+            f"notification journal for {m.batch_id}")))
     except OSError as exc:
         logger.critical("notification journal unavailable (%s); fatal alert NOT journalled", type(exc).__name__)
         return _try_notify(fatal_notify, what)
