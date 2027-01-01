@@ -146,8 +146,9 @@ python -m orchestrator close-batch --manifest <file> --approved-sha256 <hash> \
 ```
 
 * It must run **interactively** in a terminal where the orchestrator's volume is mounted (an
-  interactive shell in the orchestrator container). Whether Railway provides that is not yet
-  validated.
+  interactive shell in the orchestrator container, via `railway ssh`). A cron service has no
+  running container between runs, so follow the procedure in OPERATIONAL_HANDOVER.md §K. It is
+  not yet validated on Railway.
 * List **every** open condition id from the alerts (`Ref:` lines name them). Use `none` only if
   there are none.
 * It accepts no time or date. It asks for three confirmations, one at a time. For each, do the
