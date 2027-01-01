@@ -1,4 +1,4 @@
-# Security and permissions assessment (updated Gate A, 31 Dec 2026)
+# Security and permissions assessment (updated Gate A, 31 Dec 2026; reconciled Phase 4, 1 Jan 2027)
 
 Each control is labelled:
 * **platform**: enforced by Railway, Alpaca or PostgreSQL;
@@ -11,7 +11,11 @@ Nothing here is claimed as platform-enforced least privilege unless it says plat
 
 > **A separate security decision is required before any credential or infrastructure is
 > provisioned.** No token, role, service, volume, check, OAuth app or notification channel exists.
-> See RISK_REGISTER.md for the full register and the Phase 3B2 gate.
+> See GATE_A_DECISION_REGISTER.md for the open decisions and RISK_REGISTER.md for the detail.
+> R16 (mutation safety) is fixed and CI-validated at 9030a20; that is not a deployment approval.
+> Phase 3C/3D/4 code is CI-validated through 027a849. Still no token, role, service, volume, check,
+> OAuth app or channel exists (re-checked read-only on 1 Jan 2027: the staging project has only
+> `ai-stock-trading-bot` and `Postgres`).
 
 ## Railway project token (proposed, not created)
 
@@ -36,6 +40,11 @@ Documented, and checked again in Phase 3B1:
   `variableCollectionUpsert` mutation with a `Project-Access-Token` header and does not block
   project tokens. This shows intent, not server permission.
 * Not proven until an approved, attended, idempotent probe is run (RISK_REGISTER.md, gate 4).
+* Phase 4 research: community reports conflict. One Railway Central Station post reports project
+  tokens getting "Not Authorized" on `variableCollectionUpsert` and `serviceInstanceRedeploy`;
+  the Railway API page lists project tokens for "Deployments, service-specific automation". Neither
+  is authoritative for this token. **A "no" answer is a realistic outcome** and would mean the
+  orchestrator cannot arm tests (fallback: a human arms each test; never a broader token).
 
 Application safeguards. None of these is a Railway permission boundary:
 * Writes are refused unless the key set is exactly the three test variables with
@@ -111,6 +120,8 @@ pinned commit, CI and token rotation after the batch; none of them is a platform
   throwaway local PostgreSQL 16 cluster. It shows that every reader query works and that writes
   and CREATE are refused by privilege even with read-only mode switched off.
   `sql/verify_orchestrator_ro.sql` is the read-only check for the real staging DB (not run).
+  Phase 4 fixed it so the pre-provisioning run completes (before the fix, V4 aborted the
+  transaction when the role did not exist, and V5–V14 returned nothing).
 * **Decisions recorded in the SQL file** (DB-wide, not applied): PUBLIC CREATE on public before
   PG15; PUBLIC TEMPORARY; PUBLIC EXECUTE and SECURITY DEFINER functions; RLS.
 
@@ -124,15 +135,23 @@ pinned commit, CI and token rotation after the batch; none of them is a platform
     on crash.
   * Test: real multi-process tests.
 * **R4 recovery gate (application).** An activated scenario with no terminal outcome halts the
-  process with CRITICAL before any scheduling decision. It makes no writes and no external
-  calls. A notification that was not delivered is reported as not delivered, and the process
-  exits non-zero.
+  process with CRITICAL before any scheduling decision. It records a `recovery_halt` event and
+  journals the alert, and makes no Railway, broker or database call. A notification that was not
+  delivered is reported as not delivered, and the process exits 4.
+* **Storage guard (application, Stage 1a).** The state volume's mount identity, mount point,
+  device and sentinel are checked before the lock or any state is read; any doubt exits 7 with
+  nothing read, written or called. State I/O goes through the validated directory descriptor.
+* **Platform caveat (Phase 4 research).** Railway documents that cron skips a tick while the
+  previous run is active, but a Railway employee acknowledged that the skip "isn't currently
+  happening" (Central Station, undated, not stated as fixed). Whether overlapping cron runs can
+  mount the same volume is undocumented. The flock covers one container only. See R5.
 
 ## Notifications
 
 * The Telegram token is never logged or included in message text (tested). Healthchecks `/fail`
   is the second channel.
 * Nothing is configured; `ORCH_NOTIFY` is off. `--dry-run` never constructs a notifier.
+* Healthchecks ping URLs are secrets too (anyone holding one can send signals to the check).
 
 ## Bot candidate
 

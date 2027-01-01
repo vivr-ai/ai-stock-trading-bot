@@ -5,6 +5,12 @@ exists: the batch expiry date and complete manifest still need confirmation.
 `manifests/example_batch.json` is an **example** with a placeholder expiry. Its hash
 is not an approval.
 
+**Phase 4 note (implemented behaviour):** after a batch ends (all PASS, or stopped), later
+scheduled runs keep running until the schedule is removed. At or after the manifest expiry (or
+when `max_sessions` is reached) the engine records an administrative stop; with a flat broker that
+is Category A (one silent reminder per session day) and it needs `close-batch`. Remove the
+schedule or close the batch when it ends (OPERATIONAL_HANDOVER.md, R).
+
 ## Scope
 | Scenario | Status in the initial batch |
 |---|---|
@@ -68,6 +74,12 @@ Enforced by `engine.py` (`_start_gate`) and tested in `tests/orchestrator/test_l
   after the request expiry. This is why 13:00 is refused: its first cycle is 13:30,
   which equals `until`, and d3befa1 refuses an entry when `now >= until`. It also
   refuses a slot whose test_closed would need a cycle after 15:30 ET.
+
+## Activation evidence (R16, CI-validated at 9030a20)
+A scenario can be PASS only if its activation was independently verified by a read showing the
+exact intended values. Otherwise `C-ACTIVATION` is INCONCLUSIVE and the batch stops CRITICAL.
+`cleanup_verified` needs new-deployment, lease, paused and broker-flat evidence. Detail:
+RISK_REGISTER.md, R16.
 
 ## T5: deferred
 * T5-6 (DB gate DOWN → RECONCILING → HEALTHY, alerts, pause) is LOG-class evidence. A

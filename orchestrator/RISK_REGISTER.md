@@ -1,6 +1,7 @@
-# Security and operational risk register: Gate A decision register (updated 31 Dec 2026, Phases 3B2A/3B2B)
+# Security and operational risk register (updated 31 Dec 2026, Phase 3B3; reconciled Phase 4, 1 Jan 2027)
 
-Baseline: staging-orchestrator @ c8279f6, plus the uncommitted Phase 3B2 / 3B2A working-tree changes. Control classes: **P** platform · **A** application ·
+Baseline: staging-orchestrator @ 027a849 (Phase 4). Phase 3B3 baseline was 9030a20 (CI run 52890436532: SUCCESS). The operator-facing summary of
+open decisions is **GATE_A_DECISION_REGISTER.md**; this file holds the detail and history. Control classes: **P** platform · **A** application ·
 **T** test/CI · **O** operational. Status values: ACCEPTED · FIXED · OPEN — DESIGN ·
 OPEN — EXTERNAL VALIDATION · BLOCKED — REQUIRES OPERATOR APPROVAL.
 
@@ -11,19 +12,114 @@ OPEN — EXTERNAL VALIDATION · BLOCKED — REQUIRES OPERATOR APPROVAL.
 | R2 | Staging-wide credential exposure | **ACCEPTED** (operator, 31 Dec 2026; re-audit triggers below) | No | — |
 | R3 | Alpaca credential strategy | **BLOCKED — REQUIRES OPERATOR APPROVAL** | **Yes** (decides which credential Gate B provisions) | OAuth read-only preferred. The fallback to the full-access staging N70Z keys is **not** automatically approved; it needs its own explicit decision |
 | R4 | Recovery gate | **FIXED** (c8279f6) | No | — |
-| R5 | Process lock / single instance | **FIXED** in code; deployment model **BLOCKED — REQUIRES OPERATOR APPROVAL** (cron vs always-on worker undecided) | **Yes** (model must be approved before provisioning) | One service, one deployment, one volume, no replicas, no second runner |
-| R6 | Notification configuration | **BLOCKED — REQUIRES OPERATOR APPROVAL** | No for Gate B. Yes before unattended tests | Telegram + Healthchecks (email route) + Railway crash notifications |
+| R5 | Process lock / single instance | **FIXED** in code (same container); cron model implemented (D7) but **BLOCKED** on platform validation (Phase 4 findings 2–5: overlap, cron+volume, restart policy, TTY) and operator approval | **Yes** | One service, one deployment, one volume, no replicas, restart policy NEVER; validate with a harmless probe service first |
+| R6 | Notification configuration | **BLOCKED — REQUIRES OPERATOR APPROVAL** (channels implemented and tested with fakes; nothing configured or sent) | No for Gate B. Yes before unattended tests | Telegram + Healthchecks (email route) + Railway crash notifications; test plan in OPERATIONAL_HANDOVER.md |
 | R7 | Live API behaviour | **OPEN — EXTERNAL VALIDATION** | It *is* Gate B work | Read-only validation sequence |
 | R8 | Railway error classification | **FIXED** (c8279f6), subject to the R1 consistency correction (3B2A, documentation); real error shapes OPEN — EXTERNAL VALIDATION | No | — |
-| R9 | DB least privilege | **BLOCKED — REQUIRES OPERATOR APPROVAL** | Gate B includes only the operator-run **read-only** checks V1–V14. Role creation and grants are a **separate later step**. No project database has been changed | Role script only; DB-wide changes only if the live checks require them |
-| R13 | Human-response policy | **BLOCKED — REQUIRES OPERATOR APPROVAL** | No for Gate B. Yes before unattended tests | OPERATIONS_POLICY.md (revised 3B2A: category A vs B urgency) |
-| R16 | Pre-mutation read, already-cleared shortcut, no-op mutation, activation read-back | **OPEN** — both defects fixed (3B2A); operator-approved read-back behaviour implemented (3B2B); 59 tests passing locally; local commit only, **CI not yet run** | No for Gate B. Yes before any mutation | Remains open until pushed and CI-green |
+| R9 | DB least privilege | **BLOCKED — REQUIRES OPERATOR APPROVAL** | Gate B includes only the operator-run **read-only** checks V1–V14 (script fixed in Phase 4 so the pre-role run completes). Role creation and grants are a **separate later step**. No project database has been changed | Role script only; DB-wide changes only if the live checks require them |
+| R13 | Human-response policy | **BLOCKED — REQUIRES OPERATOR APPROVAL** (provisional operator preference B3, not approved) | No for Gate B. Yes before unattended tests | B3 now; B1 only after a real night-time wake test |
+| R16 | Pre-mutation read, already-cleared shortcut, no-op mutation, activation read-back | **FIXED — IMPLEMENTATION AND CI VALIDATED** (commit 9030a20; CI run 52890436532). Validated against fakes only; live Railway behaviour remains R1/R7 | No | — |
 
 Also retained: T5 log evidence (T5 deferred) · T4 kill_at re-arm (T4 excluded) · volume loss ·
 broker-first monitoring · late duplicate-sell detection. None of these blocks Gate B.
 
-**Gate A is NOT fully passed.** R3, R5 (model), R9, R13, R6, the R16 fixes and the Gate B scope
-itself need explicit operator or reviewer decisions.
+**Gate A: NOT PASSED. Gate B: NOT STARTED.** R16 being fixed does not pass Gate A. R1, R3, R5
+(model), R6, R7, R9, R13 and the Gate B scope itself still need operator decisions or external
+validation.
+
+## Phase 4 reconciliation and findings (1 Jan 2027)
+
+**Baseline:** `staging-orchestrator` @ `027a849` (9e8557f CI run 53094009907 SUCCESS; 027a849 CI:
+see the Phase 4 report). Evidence classes below: **[V]** verified implementation or test ·
+**[O]** official platform documentation · **[X]** actual external observation (read-only) ·
+**[C]** community report, not authoritative · **[A]** operator attestation · **[R]** recommendation.
+
+**Read-only external observations [X]** (Claude's account-level Railway access, not the
+orchestrator's project token, so they say nothing about that token's permissions):
+* staging project `19062fd5-a8e4-474f-9df7-f5828b6db59b` (name `trading-bot-staging`) matches
+  the code's hard guard; environment `9e38c5ee-63e2-4a64-8272-8bc4342219f8`; bot service
+  `7c411650-9c47-46ed-82ff-77255f976b65` on commit d3befa1; Postgres `2a6cb99e-…`;
+* no orchestrator service, volume, token or cron exists;
+* deployment `createdAt` is shown as `2026-12-29T17:01:02.731Z` (the MCP tool may reformat it);
+  `verify.ts()` parses that shape correctly [V].
+
+**Platform findings that change the plan:**
+1. **Config as Code ended today [O].** Railway stopped reading `railway.toml`/`railway.json` on
+   2027-01-01 ("hard cutoff"); new services cannot opt in; running deployments are not interrupted
+   and the service's saved settings take over. The orchestrator must therefore be configured with
+   **dashboard service settings** (OPERATIONAL_HANDOVER.md), not a second toml. **Side effect for
+   the existing bot services (staging and production), outside this project's authority:** values
+   that existed only in the root `railway.toml` (e.g. `restartPolicyType = "ON_FAILURE"`, max 10)
+   are no longer applied at the next deploy unless they are also in the saved settings. The staging
+   bot's saved settings show start and pre-deploy commands but no restart policy. **Operator to
+   check both services' saved settings before their next deploy. Claude changed nothing.**
+2. **Cron overlap is not guaranteed [O]+[C].** Docs: a tick is skipped while the previous run is
+   Active. A Railway employee acknowledged "that skip isn't currently happening" (Central Station,
+   not stated as fixed). Community: manual runs and redeploys bypass the check.
+3. **Cron and volumes: undocumented [O].** No page states that a cron service can mount a volume,
+   or what happens to the mount when runs overlap.
+4. **Restart policy and cron: conflicting [C].** Several community answers say the restart policy
+   applies to a cron run (default On Failure, up to 10 restarts), others say it does not. A
+   non-zero exit (4, 6, 7, 8) could therefore be re-run within minutes, re-sending CRITICAL
+   alerts. `NEVER` is documented as a restart policy [O] (plan limits apply).
+5. **close-batch needs a TTY in a container with the volume [O].** `railway ssh` opens an
+   interactive shell in a **running** deployment. A cron container exists only while a run is in
+   progress, and during a run the lock is held (close-batch exits 5, by design). There is no
+   documented way to open a shell into an idle cron service. A procedure is proposed in the
+   handover (temporarily run the service with `sleep` as its command) but it is unvalidated.
+6. **Project-token write permission [C].** A community report describes "Not Authorized" for
+   `variableCollectionUpsert` and `serviceInstanceRedeploy` with a project token. R1 may resolve
+   as "no".
+7. **Alpaca [O].** Read-only key permissions exist only for Broker API credentials (page updated
+   2026-11-24). OAuth: no scope means read-only; `trading` is required to place, cancel or modify
+   orders; "any paper account … associated with the OAuth Client" can connect; redirect URIs must
+   be whitelisted; expiry, refresh and revocation remain undocumented. `alpaca_ro.py` currently
+   sends API-key headers, so OAuth needs a small reviewed Bearer-auth change (not made).
+8. **Telegram [O].** `disable_notification` sends "a notification with no sound". That is not
+   the same as no notification; whether it wakes anyone depends on device settings.
+9. **Healthchecks [O].** Cron-schedule checks take an expression, time zone and grace; `/fail` and
+   non-zero `/<exit>` signal failure; a `/start` without a success ping within grace marks the check
+   down (the orchestrator no longer sends `/start`).
+
+**Defect found and fixed [V]:** `sql/verify_orchestrator_ro.sql` could not complete its documented
+pre-provisioning run (the Gate B run): V4 raised "role does not exist", aborting V5–V14. Fixed in
+027a849 with a regression test; meanings after provisioning are unchanged.
+
+
+## Phase 5 (1 Jan 2027): external validation performed
+
+**R5 cron probe: VERIFIED on Railway (staging project, service `cron-probe`, 1 GB volume,
+restart policy Never, `*/5` schedule, 18 runs, 06:35–08:20 UTC; then deleted, removal verified).**
+
+| # | Test | Observed | Result |
+|---|---|---|---|
+| 1 | Tick while a run is active (12-min and 2.5-min runs) | "Starting Container" logged, no execution; the next run began only after the previous one ended; the shared log never interleaved | **PASS**: no overlap in 18 runs |
+| 2 | Volume in every cron run | Each run read all earlier runs' lines from `/probe/log`, across 9 different deployment ids | **PASS** |
+| 3 | Exit 8 with restart Never | Deployment CRASHED; **no restart**; the next scheduled tick still ran (on a new deployment id, 0.5–3 min after the tick) | **PASS** (a stopped batch keeps being re-invoked on schedule; no rapid retries) |
+| 4 | `railway ssh` with a TTY | Not testable from Claude's environment (no Railway CLI or SSH key) | **NOT TESTED** |
+| 5 | Redeploy during a run | Active run stopped ("Stopping Container"; its END never written); the new deployment waited for the next tick | **PASS**: no interleaving; an orchestrator run killed this way halts at R4 next time (fail-closed) |
+| 6 | Manual `run-cron` during a run | No second process started | **PASS** |
+
+Observed start latency: 0.5–3 minutes after the tick; after a crash some `*/5` ticks were
+skipped. Not material for a `*/30` schedule. The Railway-staff-acknowledged overlap gap (Phase 4
+finding 2) did **not** reproduce here; one probe session is evidence, not a guarantee, so the
+in-container flock and the R4 gate remain the backstops.
+
+**Orchestrator service:** created **staged only** (`staging-orchestrator`, pinned to 2521e13,
+restart Never, no cron, 1 GB volume at `/orch`, region sfo, ORCH_LIVE unset). Railway's commit
+step asked for a confirmation that received no answer, so nothing is deployed yet.
+
+**Code (2ab8dc0):** Alpaca OAuth Bearer mode and refusal of key variables (R3); network errors
+become `AlpacaReadError` (defect fix); one-off ops checks for R7/R1/R6; Gate B runner for R9.
+
+**R13 decision (operator, Phase 5 instruction):** B3 (attended-only) is **rejected** as the
+operating model. The policy is autonomous containment (OPERATIONS_POLICY.md, Phase 5 section).
+Wake-capable alerting is **not** tested and is not relied on for safety.
+
+**Status changes in Phase 4:** none of R1, R3, R5, R6, R7, R9, R13 can be closed without
+external tests or operator decisions (Gate A matrix: OPERATIONAL_HANDOVER.md §2). R5's cron model
+now carries specific platform risks (items 2–5) that must be tested before Gate B.
+
 
 ## R2: ACCEPTED BY OPERATOR, SUBJECT TO AUDIT AT FUTURE CREDENTIAL CHANGES
 1. The operator manually audited the Railway environment variables of production
@@ -104,7 +200,31 @@ The R2 acceptance does **not** prove the token's actual permissions. R1 stays op
   would be equivalent to a routine cleanup redeploy. Verify that the bot restarts paused and
   cleared and that the lease is re-acquired.
 
-## R16: defects fixed in Phase 3B2A (working tree, uncommitted)
+## R16: FIXED — IMPLEMENTATION AND CI VALIDATED
+
+**Evidence:**
+* Commit `9030a20f5b5c5a65d266fc78a284ef8f480399f6` ("Harden orchestrator mutation safety and
+  finalize Gate A review"; parent c8279f6).
+* GitHub Actions workflow `tests`, run 52890436532 (event push, tested SHA 9030a20): **SUCCESS**,
+  no failed jobs. https://github.com/vivr-ai/ai-stock-trading-bot/actions/runs/52890436532
+
+| CI step | Result |
+|---|---|
+| L21 dedicated coverage step (`test_l21_coverage.py`) | 12 passed |
+| Orchestrator suite | 218 passed (includes the 59 R16, 5 T6 and 12 L24 tests) |
+| Full repository suite | 930 passed, 1 skipped |
+| Example manifest validation | SUCCESS |
+
+* The 3 L21 Gap C direct tests (`test_l21_gap_c_direct.py`) run in the full suite, which is why
+  the local L21 total was 15 and the dedicated step shows 12.
+* The one skip matches local runs: `tests/test_ledger_apply.py:123`, "export not present".
+  Pre-existing.
+
+**Scope of the validation:** the code and its tests against in-memory fakes. Real Railway API
+behaviour is **not** validated: the permission probe is R1; response shapes, identity fields and
+`createdAt`/skew are R7. This is not an approval to deploy the orchestrator.
+
+### History: defects fixed in Phase 3B2A/3B2B
 **Correction kept from Gate A:** the `skipDeploys: true` probe answers B and C only. It cannot
 show whether a no-op write with the default `skipDeploys: false` deploys (D). D is avoided by
 design and **not tested**.
@@ -328,11 +448,11 @@ R9 checklist split:
    * the Gate B scope above: read-only only, with **no** role creation, grant or mutation;
    * the R1 probe and R9 provisioning as separately approved later steps.
 2. The operator-run read-only DB checks V1–V14 planned.
-3. Reviewer acceptance of the R16 3B2A fixes. They are committed and pass CI before **any**
-   mutation, including the R1 probe.
+3. R16 fixes committed and CI-green: **done** (9030a20, run 52890436532). They are the
+   precondition for any later mutation, including the R1 probe.
 4. Credential handling procedure: secrets entered only in the Railway/Alpaca UIs or with
    `\password`, never pasted to Claude or ChatGPT.
-5. The 27 Nov recovery instructions updated to clear all **three** variables before any
-   unattended use (not needed for Gate B itself).
+5. ~~The 27 Nov recovery instructions updated to clear all **three** variables~~ **Done:**
+   OPERATOR_RECOVERY_GUIDE.md (Stage 6, 4cc169e; exit table corrected 9e8557f).
 
 The final B2027-01-B manifest hash is not generated.

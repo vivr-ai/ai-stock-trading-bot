@@ -1,10 +1,49 @@
 # CRITICAL alert and human-response policy (R13). PROPOSED, Gate A, revised Phase 3B2A, 31 Dec 2026
 
 Status: **proposed, NOT accepted. Every item marked [OPERATOR DECISION] needs explicit approval.**
+The R16 events below are implemented and CI-validated (9030a20); the response policy is not approved.
 No notification channel is configured yet (R6).
 
+**Reconciled Phase 4 (1 Jan 2027).** Implemented since this policy was drafted (Phase 3C, D1–D8):
+the alert cadence (CRITICAL repeats on every run until closure; Category A one silent reminder per
+NYSE session day), evidence-based Category A/B classification, `ack-alert` (records only, no
+effect on alerts) and `close-batch` (attended, operator-attested). The operator runbook is now
+OPERATOR_RECOVERY_GUIDE.md. **R13 is still not decided.** The operator has stated a provisional
+preference for B3 (attended only) until wake-capable alerting is configured and tested; that
+preference is **not** an approval.
+
+## Phase 5 (1 Jan 2027): autonomous containment policy (operator direction)
+
+The operator rejected B3 (attended-only). The target is unattended routine PAPER operation in
+which **safety does not depend on a person responding**. What the implementation does without
+any human action (IMPLEMENTED and CI-tested; Railway cron behaviour VERIFIED by the Phase 5 probe):
+
+* **Normal:** scheduled runs execute only an approved manifest's scenarios, one activation each,
+  with broker-first monitoring; the bot's own protection, single-use expiring request, 1 share,
+  ≤ $100 and paused strategy stay in force.
+* **Category A** (fresh, complete broker read: flat): the batch stops; no new scenario; one silent
+  reminder per NYSE session day.
+* **Category B** (anything unknown or unprotected): the batch stops immediately and permanently
+  (exit 8 on every later run); **no further activation is possible**; no order, cancellation or
+  variable write is sent on uncertain state; CRITICAL repeats on every scheduled run; no success
+  ping is sent, so Healthchecks stays down. A human is **not** needed to prevent further
+  automated activity.
+* **Both channels down:** the same containment holds; only the notification is missing.
+* **R4 (restart after activation):** halts fail-closed. **Automatic recovery was evaluated and
+  NOT implemented.** It would have to prove, from fresh authenticated evidence, that the activated
+  request can no longer produce an entry and that no exit or order is in flight. The bot's request
+  is single-use and expires within 8 hours, but the orchestrator cannot read the bot's internal
+  exit state authoritatively, and any recovery action (clearing variables) is itself a mutation
+  that triggers a redeploy, which the R16 rules forbid while a position or working order may exist.
+  Containment is therefore complete without it; only the *resumption* of testing needs a human
+  (close-batch, new batch id).
+* **Not claimed:** zero-human recovery from every infrastructure or broker failure. An exceptional
+  incident leaves the system halted and safe, awaiting a person.
+
 ## Principles (already enforced in code unless marked)
-1. CRITICAL is sent immediately, never queued for waking hours (notify.py; tested at 02:30 Brisbane).
+1. Every alert is sent immediately; nothing is queued for waking hours (D3: the queue was removed).
+   CRITICAL uses sound and Healthchecks `/fail`; ACTION_REQUIRED (Category A only) is a silent
+   Telegram message.
 2. A disabled or failed channel is reported as **not delivered**, never as success. The process
    exits non-zero with a FATAL banner when nothing was delivered (runner.py).
 3. After an incomplete activation the orchestrator **stops** (R4 recovery gate, exit 4). It does
@@ -12,8 +51,8 @@ No notification channel is configured yet (R6).
 4. The **bot's own protection** (exit manager, ProtectionManager, test hold timer and exit,
    until= expiry, single-use request, 1 share, ≤$100 cap, strategy paused) remains
    responsible for any open test position. The orchestrator never "rescues" a position.
-5. Any CRITICAL ends the batch. [OPERATOR DECISION, recommended] It is **not resumed**; work
-   continues only under a new batch id with a new approval.
+5. Any CRITICAL ends the batch (implemented: later runs exit 8 until `close-batch`). It is **not
+   resumed**; work continues only under a new batch id with a new approval.
 
 ## 1. What counts as an urgent CRITICAL event
 | Event | Raised by | Position risk |
@@ -29,9 +68,10 @@ No notification channel is configured yet (R6).
 | R16: activation contradicted by a later read (`activation_contradicted`), or a scenario that would otherwise PASS but whose activation was never verified | engine | Controls state unknown; treat as category B unless the broker line shows flat |
 | R16: cleanup not proven to have reached the running bot (`cleanup_unverified`), including variables found already CLEARED by someone else | engine | Broker flat at the check; the running bot's controls are unknown |
 
-**Not CRITICAL** (ACTION REQUIRED, waking hours): preflight blocked, NOT_RUN (no entry),
-deferral, lock held by another process (exit 5), FAIL or INCONCLUSIVE with flat broker
-and verified cleanup.
+**Not CRITICAL** (ACTION_REQUIRED, silent, sent immediately): only when a fresh, complete broker
+read taken at the stop shows 0 positions and 0 open orders (Category A), e.g. preflight blocked,
+NOT_RUN, FAIL or INCONCLUSIVE with a flat broker. Anything else is CRITICAL/Category B. Deferral
+and exit 5 (lock held) raise no alert.
 
 ## 2–4. Channel failure
 | Situation | What happens | Residual |
@@ -55,15 +95,13 @@ and verified cleanup.
    * staging test variables (Railway dashboard);
    * the bot's latest deployment and logs; the bot paused; the lease renewing.
 3. If a test position is open and protected, let the bot manage it. Do nothing at the broker.
-4. If a position is open and **unprotected** or stuck, follow
-   `claude/t1-operator-recovery-instructions-2026-11-27.md`. Any broker action is manual,
-   by the operator only.
+4. If a position is open and **unprotected** or stuck, follow OPERATOR_RECOVERY_GUIDE.md
+   (section F). Any broker action is manual, by the operator only.
 5. Only when flat with 0 open orders: clear the **three** test variables manually
    (`STAGING_TEST_ENTRIES_ENABLED=false`, `STAGING_TEST_ENTRY_REQUEST` empty,
    `STAGING_FAULTS` empty) in one change that redeploys the bot. Confirm the bot restarted
    paused with the controls cleared.
-   **Note:** the 27 Nov recovery instructions predate `STAGING_FAULTS` and list only two
-   variables. They must be updated before unattended use (Gate B documentation item).
+   (Done: OPERATOR_RECOVERY_GUIDE.md covers all three variables.)
 6. Record the incident: timeline, broker evidence, what was changed and by whom.
 
 ## 6. Conditions before any further unattended work
@@ -77,8 +115,8 @@ All must be true and evidenced:
 * the reviewer has decided the incomplete scenario's outcome (FAIL or INCONCLUSIVE) and the
   incident report;
 * [OPERATOR DECISION] a **new batch id and manifest approval**. The halted batch's run-state
-  file is archived, not edited. (The code offers no "resume" or "acknowledge" command by
-  design; adding one would be a separate reviewed change.)
+  file is kept, not edited. There is still no "resume" command. `ack-alert` only records that an
+  alert was seen; `close-batch` ends the alerts of a stopped batch (guide section I).
 
 ## Human response urgency: two categories [OPERATOR DECISION]
 The 18-hour expectation proposed at Gate A is **not** a universal rule. Urgency depends on what

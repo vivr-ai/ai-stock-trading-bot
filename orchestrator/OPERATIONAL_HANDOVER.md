@@ -3,6 +3,13 @@
 **GATE A: NOT PASSED. GATE B: NOT STARTED. NOTHING IS DEPLOYED.**
 Baseline: branch `staging-orchestrator` @ `027a849`. Main (`a88ed0f`) is untouched.
 
+> **Phase 5 update (1 Jan 2027).** A3 (cron probe) was run on Railway and passed tests 1, 2, 3, 5
+> and 6; test 4 (ssh TTY) could not be run from Claude's environment (RISK_REGISTER.md, Phase 5).
+> The orchestrator service exists **staged, not deployed** (Railway's commit confirmation went
+> unanswered). Code 2ab8dc0 adds OAuth read-only auth, the ops checks and the Gate B runner.
+> The operator rejected B3; the policy is autonomous containment (OPERATIONS_POLICY.md).
+> Remaining steps and the access request are in §10.
+
 This document is the operator's single reference for deploying and running the orchestrator
 **once the approvals in §9 are given**. An example setting is not an active deployment: every
 item says which of these it is.
@@ -384,3 +391,29 @@ It needs a one-off probe script (a reviewed change, not made).
 
 Rollback for each: delete the created service, volume, token, check, OAuth grant or role. No
 bot or production resource is touched by any item.
+
+## 10. Phase 5 continuation runbook (once the access items are done)
+
+Variables already staged on `staging-orchestrator` (values never seen by Claude): staging ids,
+`ORCH_VOLUME_ROOT=/orch`, `ORCH_STATE_DIR=/orch/state`, `TELEGRAM_*` (references to the staging
+bot's variables), `ORCH_RO_PASSWORD` (Railway-generated), `DATABASE_URL_READONLY` (references).
+
+1. **Commit the staged service** (dashboard "Deploy" / accept-deploy). The first run executes
+   `init-volume` only and exits; read `ORCH_VOLUME_ID` from its log and set it.
+2. **Push 2ab8dc0 and the docs commit;** repin the service to that commit.
+3. **Storage check:** start command `run --dry-run`; `storage.ok` must be true; redeploy once and
+   confirm the same volume id (persistence).
+4. **Gate B:** a temporary service `gate-b-runner` from the same commit with
+   `ADMIN_DATABASE_URL=${{Postgres.DATABASE_URL}}`, `ORCH_RO_PASSWORD=${{staging-orchestrator.ORCH_RO_PASSWORD}}`,
+   `ORCH_RO_URL=${{staging-orchestrator.DATABASE_URL_READONLY}}`, restart Never; run
+   `python -m orchestrator.gate_b pre`, then `provision` only if `pre` is ok, then `post`;
+   delete the service and confirm removal.
+5. **R7/R1:** with `RAILWAY_TOKEN` set, start command `python -m orchestrator.ops_checks identity`,
+   then `... permission-probe --orch-service-id d9bc4bb3-37bd-4958-8a58-d0b4285d9a33 --confirm-probe`
+   once; then delete `ORCH_PERMISSION_PROBE` and re-read.
+6. **R6:** `ORCH_NOTIFY=1`, `HEALTHCHECK_ORCH_URL` set; `ops_checks notify-test` for
+   `critical`, `silent`, `ping`, `fail`; then confirm Healthchecks goes down after the grace.
+7. **R3:** `ALPACA_OAUTH_TOKEN` set (read-only grant); dry run reads N70Z identity, positions,
+   orders, activities.
+8. **Only if every step passed:** create the manifest (new batch id, exact T6/L24 parameters),
+   approve its hash, set the start command, set `ORCH_LIVE=1`, set the cron `*/30 13-20 * * 1-5`.
